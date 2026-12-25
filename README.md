@@ -1,19 +1,43 @@
+<div align="center">
+
+<img src="assets/banner.png" alt="Alioth Forge Banner" width="100%" />
+
 # Alioth Forge · 玉衡铸造
 
-![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)
-![Zero Runtime Deps](https://img.shields.io/badge/Dependencies-Zero-brightgreen.svg)
-![Device](https://img.shields.io/badge/Device-Redmi%20K40%20%28alioth%20%2F%20aliothin%29-red.svg)
-![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
+**专为 Redmi K40 / POCO F3 / Mi 11X（`alioth` / `aliothin`）打造的自动化 Magisk Root 与 `boot.img` 工具箱**
 
-**Alioth Forge（玉衡铸造）** 是一款专为 **Redmi K40（代号 `alioth`）**（兼容同源机型 POCO F3 `alioth` / Xiaomi Mi 11X `aliothin`）打造的零第三方依赖自动化 Magisk Root 与 `boot.img` 工具箱。
+**简体中文** | [English](README_EN.md)
 
-> **English Summary:** `alioth-forge` is a zero-dependency Python 3.10+ CLI and interactive wizard that automates rooting an unlocked-bootloader **Redmi K40 (`alioth` / `aliothin`)** via official Magisk boot-image patching (`boot_patch.sh` over non-root ADB shell) and guarded Fastboot A/B slot flashing, complete with built-in `.tgz` / `.zip` / `payload.bin` extraction, safe `fastboot boot` testing, and SHA-256 verified stock `boot.img` backup & restore.
+[![Release](https://img.shields.io/github/v/release/b1366813874-del/alioth-forge?style=flat-square&color=0ea5e9&label=Release)](https://github.com/b1366813874-del/alioth-forge/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/b1366813874-del/alioth-forge/total?style=flat-square&color=22c55e&label=Downloads)](https://github.com/b1366813874-del/alioth-forge/releases)
+[![Windows EXE](https://img.shields.io/github/actions/workflow/status/b1366813874-del/alioth-forge/release.yml?style=flat-square&label=Windows%20EXE)](https://github.com/b1366813874-del/alioth-forge/actions/workflows/release.yml)
+![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3b82f6?style=flat-square)
+![Zero Runtime Deps](https://img.shields.io/badge/Dependencies-Zero-10b981?style=flat-square)
+![Devices](https://img.shields.io/badge/Device-Redmi%20K40%20%2F%20POCO%20F3%20%2F%20Mi%2011X-ef4444?style=flat-square)
+[![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square)](LICENSE)
+
+[**⬇ 下载 Windows 单文件开箱版 `alioth-forge.exe`**](https://github.com/b1366813874-del/alioth-forge/releases/latest) · [快速上手](#快速上手) · [命令参考](#常用命令参考) · [常见问题](#常见问题与排错-faq)
+
+</div>
+
+---
+
+**Alioth Forge（玉衡铸造）** 是一款专为 **Redmi K40（代号 `alioth`）**（兼容同源机型 **POCO F3 `alioth`** / **Xiaomi Mi 11X `aliothin`**）打造的零第三方依赖自动化 Magisk Root 与 `boot.img` 工具箱。提供内置官方 Platform-Tools 的 **Windows 单文件 `alioth-forge.exe`**（双击即用、无需安装 Python）以及跨平台命令行 / 中文交互向导。
+
+## 为什么用 Alioth Forge？对比传统手动 Root
+
+| 维度 | 传统手动 Root | Alioth Forge · 玉衡铸造 |
+| --- | --- | --- |
+| **环境准备** | 手动下载 Python / adb / fastboot 并配置环境变量 | **`alioth-forge.exe` 单文件内置官方 `adb` / `fastboot`，双击即用**；源码版亦支持零依赖一键下载 |
+| **`boot.img` 提取** | 手动解压数 GB 线刷包，或额外寻找第三方 `payload-dumper` | **直接传入 `.tgz` / `.zip` / `payload.bin` / `boot.img`**，流式提取并自动校验 `ANDROID!` 魔数与 SHA-256 |
+| **防误刷守卫** | 纯手工敲命令，易误入 `fastbootd`、错刷槽位或拿错系统版本 | **机型代号锁 + `fastbootd` 自动拦截并切回 bootloader + 系统版本/安全补丁比对 + `--test-boot` 临时引导测试** |
+| **救砖保障** | 忘记备份原版 `boot.img`，翻车后只能重刷完整线刷包 | **刷入前自动备份原版 `boot.img` 并生成 SHA-256 `manifest.json`，一键 `restore --backup latest` 还原** |
 
 ---
 
 ## 核心特性
 
-- **零第三方运行时依赖**：仅使用 Python 3.10+ 标准库，双击 `run.bat`（Windows）或运行 `./run.sh`（Linux / macOS）即可启动。
+- **零第三方运行时依赖**：仅使用 Python 3.10+ 标准库，Windows 可直接双击单文件 `alioth-forge.exe` 或 `run.bat`，Linux / macOS 运行 `./run.sh` 即可启动。
 - **内置多格式 `boot.img` 提取器**：
   - 直接传入 `boot.img`（自动校验 `ANDROID!` 魔数及 Header v0–v4，兼容 K40 使用的 Header v3）。
   - 小米官方 Fastboot 线刷包（`.tgz` / `.tar.gz` / `.tar.xz`）流式查找，无需完整解压数 GB 压缩包。
@@ -22,9 +46,10 @@
 - **全自动非 Root 修补**：直接从官方 Magisk APK 中以二进制模式提取 `boot_patch.sh`、`util_functions.sh` 与 `magiskboot` 等组件（同时兼容 **Magisk v25–v27** 与 **v28–v31+**），通过 `adb shell` 在 `/data/local/tmp` 内自动完成修补并自动清理临时文件；另附 `--method app` 交互式兜底方案。
 - **多重防砖安全机制**：
   - 严格校验机型代号（仅放行 `alioth` 与同源 `aliothin`，除非显式传入 `--force-device`）。
-  - ADB 与 Fastboot 双阶段复核 Bootloader 解锁状态。
+  - ADB 与 Fastboot 双阶段复核 Bootloader 解锁状态，并自动拦截 `fastbootd` 用户空间模式切回 `bootloader`。
+  - 自动对比 `boot.img` 与手机当前系统的 Android 大版本及安全补丁日期，不一致时强预警确认。
   - 支持 `--test-boot` 临时引导测试（`fastboot boot`，不写入分区，重启即恢复原版）。
-  - 显式针对 A/B 槽位刷入（`boot_a` / `boot_b` / `both`）。
+  - 显式针对 A/B 槽位刷入（`boot_a` / `boot_b` / `both`），并在 `wait_for_fastboot` 阶段锁定设备序列号防止多设备串台。
   - 刷入前自动备份原版 `boot.img` 并生成带 SHA-256 的 `manifest.json`，支持一键 `restore` 救砖还原。
 - **自动获取官方工具**：一键下载官方 Google Platform-Tools（`adb` / `fastboot`）与最新版官方 `topjohnwu/Magisk` APK。
 - **模拟演练模式 (`--dry-run`)**：不修改设备即可完整预览每一步指令。
@@ -64,7 +89,7 @@ flowchart TD
 
 ### 方式一：Windows 直接下载单文件 `alioth-forge.exe`（推荐，开箱即用）
 
-1. 前往 [GitHub Releases](https://github.com/b1366813874-del/alioth-forge/releases) 下载最新版 **`alioth-forge.exe`** 与 **`SHA256SUMS.txt`**。
+1. 前往 [GitHub Releases](https://github.com/b1366813874-del/alioth-forge/releases/latest) 下载最新版 **`alioth-forge.exe`** 与 **`SHA256SUMS.txt`**。
 2. 该单文件程序已内置官方 Google Platform-Tools 核心文件（`adb.exe`、`fastboot.exe`、`AdbWinApi.dll`、`AdbWinUsbApi.dll`），**无需安装 Python**，也无需额外配置环境变量。
 3. **双击 `alioth-forge.exe`** 即可直接进入中文交互向导（程序结束或出错时会提示按回车退出，不会闪退）；进阶用户也可在 PowerShell / CMD 中运行子命令：
    ```powershell
