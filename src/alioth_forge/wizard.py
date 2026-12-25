@@ -6,6 +6,7 @@ from pathlib import Path
 
 from alioth_forge.exceptions import AliothError
 from alioth_forge.magisk import PatchOptions
+from alioth_forge.tools import find_platform_tools
 from alioth_forge.workflow import (
     AppContext,
     run_doctor,
@@ -64,8 +65,21 @@ def _prompt_slot(ctx: AppContext) -> str:
     )
 
 
+def _check_tools_on_startup(ctx: AppContext) -> None:
+    tools = find_platform_tools(ctx.tools_dir)
+    if tools.complete:
+        return
+    ctx.console.warn("未检测到完整的 adb / fastboot 工具 (platform-tools)。")
+    if ctx.console.confirm("是否现在一键自动下载官方 Google Platform-Tools?", default=True):
+        try:
+            run_tools(ctx, download=True)
+        except AliothError as exc:
+            ctx.console.error(exc.message, hint=exc.hint)
+
+
 def run_wizard(ctx: AppContext) -> int:
     """Display an interactive menu invoking alioth-forge workflows."""
+    _check_tools_on_startup(ctx)
     while True:
         ctx.console.banner()
         ctx.console.kv_table(

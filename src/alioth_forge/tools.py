@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import stat
+import sys
 import tempfile
 import urllib.error
 import urllib.request
@@ -43,8 +44,16 @@ def _check_dir_for_tools(directory: Path) -> ToolPaths:
     )
 
 
+def _get_bundled_tools_dir() -> Path | None:
+    """Return PyInstaller bundled platform-tools directory when running frozen."""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if not meipass:
+        return None
+    return Path(str(meipass)) / "platform-tools"
+
+
 def find_platform_tools(custom_dir: Path | None = None) -> ToolPaths:
-    """Search custom_dir, managed alioth-forge tools dir, and PATH for adb/fastboot."""
+    """Search custom_dir, PyInstaller bundle, managed tools dir, and PATH for adb/fastboot."""
     adb: Path | None = None
     fastboot: Path | None = None
 
@@ -54,6 +63,10 @@ def find_platform_tools(custom_dir: Path | None = None) -> ToolPaths:
         nested = custom_dir / "platform-tools"
         if nested.is_dir():
             search_dirs.append(nested)
+
+    bundled = _get_bundled_tools_dir()
+    if bundled is not None:
+        search_dirs.append(bundled)
 
     managed = get_tools_dir()
     search_dirs.append(managed)

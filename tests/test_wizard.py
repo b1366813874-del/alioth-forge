@@ -10,6 +10,7 @@ import pytest
 from alioth_forge.console import Console
 from alioth_forge.exceptions import AliothError
 from alioth_forge.runner import CommandRunner
+from alioth_forge.tools import ToolPaths
 from alioth_forge.wizard import run_wizard
 from alioth_forge.workflow import AppContext
 
@@ -20,8 +21,17 @@ def _make_ctx() -> tuple[AppContext, io.StringIO]:
     return ctx, stream
 
 
+def _complete_tools(_: Path | None = None) -> ToolPaths:
+    return ToolPaths(adb=Path("adb"), fastboot=Path("fastboot"))
+
+
+def _missing_tools(_: Path | None = None) -> ToolPaths:
+    return ToolPaths(adb=None, fastboot=None)
+
+
 def test_wizard_dispatches_method_slot_and_restore_image(monkeypatch: pytest.MonkeyPatch) -> None:
     recorded: list[tuple[str, dict[str, object]]] = []
+    monkeypatch.setattr("alioth_forge.wizard.find_platform_tools", _complete_tools)
 
     monkeypatch.setattr(
         "alioth_forge.wizard.run_doctor",
@@ -114,6 +124,7 @@ def test_wizard_handles_invalid_choice_and_alioth_error(monkeypatch: pytest.Monk
     def _boom(ctx: AppContext) -> int:
         raise AliothError("boom", hint="retry")
 
+    monkeypatch.setattr("alioth_forge.wizard.find_platform_tools", _complete_tools)
     monkeypatch.setattr("alioth_forge.wizard.run_doctor", _boom)
     answers = iter(["99", "", "1", "", "0"])
     monkeypatch.setattr("builtins.input", lambda _: next(answers))
@@ -124,3 +135,36 @@ def test_wizard_handles_invalid_choice_and_alioth_error(monkeypatch: pytest.Monk
     assert "无效选项: 99" in out
     assert "boom" in out
     assert "retry" in out
+
+
+def test_wizard_startup_prompts_download_when_tools_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dl_calls: list[bool] = []
+    monkeypatch.setattr("alioth_forge.wizard.find_platform_tools", _missing_tools)
+    monkeypatch.setattr(
+        "alioth_forge.wizard.run_tools",
+        lambda ctx, download=False: dl_calls.append(download) or 0,
+    )
+    answers = iter(["y", "0"])  # accept download on startup, then exit menu
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+
+    ctx, stream = _make_ctx()
+    assert run_wizard(ctx) == 0
+    assert dl_calls == [True]
+    assert "未检测到完整的 adb / fastboot" in stream.getvalue()
+
+
+def test_wizard_startup_skips_download_when_declined(monkeypatch: pytest.MonkeyPatch) -> None:
+    dl_calls: list[bool] = []
+    monkeypatch.setattr("alioth_forge.wizard.find_platform_tools", _missing_tools)
+    monkeypatch.setattr(
+        "alioth_forge.wizard.run_tools",
+        lambda ctx, download=False: dl_calls.append(download) or 0,
+    )
+    answers = iter(["n", "0"])  # decline download on startup, then exit menu
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+
+    ctx, _ = _make_ctx()
+    assert run_wizard(ctx) == 0
+    assert dl_calls == []

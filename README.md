@@ -62,37 +62,46 @@ flowchart TD
 
 ## 快速上手
 
-### 1. 环境准备
+### 方式一：Windows 直接下载单文件 `alioth-forge.exe`（推荐，开箱即用）
 
-- **Python 3.10+**（安装时勾选 *Add Python to PATH*）
-- 克隆或下载本仓库源码：
-  ```bash
-  git clone https://github.com/b1366813874-del/alioth-forge.git
-  cd alioth-forge
-  ```
+1. 前往 [GitHub Releases](https://github.com/b1366813874-del/alioth-forge/releases) 下载最新版 **`alioth-forge.exe`** 与 **`SHA256SUMS.txt`**。
+2. 该单文件程序已内置官方 Google Platform-Tools 核心文件（`adb.exe`、`fastboot.exe`、`AdbWinApi.dll`、`AdbWinUsbApi.dll`），**无需安装 Python**，也无需额外配置环境变量。
+3. **双击 `alioth-forge.exe`** 即可直接进入中文交互向导（程序结束或出错时会提示按回车退出，不会闪退）；进阶用户也可在 PowerShell / CMD 中运行子命令：
+   ```powershell
+   .\alioth-forge.exe --version
+   .\alioth-forge.exe doctor
+   .\alioth-forge.exe root miui_ALIOTH_OS1.0.tgz --test-boot
+   ```
+4. （可选）校验下载文件 SHA-256：
+   ```powershell
+   Get-FileHash .\alioth-forge.exe -Algorithm SHA256
+   Get-Content .\SHA256SUMS.txt
+   ```
 
-### 2. 启动方式
+> **Windows Defender / SmartScreen 误报提示：**
+> 本程序由 PyInstaller 打包且未购买商业代码签名证书，部分杀毒软件或 Windows SmartScreen 可能会误报拦截。请确认文件来自本仓库官方 Releases 页面并核对 `SHA256SUMS.txt` 哈希一致后，点击「更多信息 → 仍要运行」或加入排除项；如有顾虑，也可采用下方源码方式自行运行。
 
-**交互式中文向导（推荐新手）：**
+### 方式二：从源码运行（Windows / Linux / macOS）
 
-- **Windows**：直接双击 `run.bat`
-- **Linux / macOS**：
-  ```bash
-  ./run.sh
-  ```
-
-**安装为命令行工具（推荐进阶用户）：**
-
-```bash
-pip install -e .
-alioth-forge --help
-```
-
-### 3. 自动安装官方 `adb` / `fastboot`
-
-```bash
-alioth-forge tools --download
-```
+1. 环境准备：**Python 3.10+**（Windows 安装时勾选 *Add Python to PATH*）
+2. 克隆或下载本仓库源码：
+   ```bash
+   git clone https://github.com/b1366813874-del/alioth-forge.git
+   cd alioth-forge
+   ```
+3. 启动方式：
+   - **交互式中文向导**：
+     - **Windows**：直接双击 `run.bat`
+     - **Linux / macOS**：`./run.sh`
+   - **安装为命令行工具（推荐进阶用户）**：
+     ```bash
+     pip install -e .
+     alioth-forge --help
+     ```
+4. 自动安装官方 `adb` / `fastboot`（源码运行时若未检测到工具，向导启动时也会自动提示是否一键下载）：
+   ```bash
+   alioth-forge tools --download
+   ```
 
 ---
 
@@ -166,8 +175,26 @@ alioth-forge tools --download
 
 ```bash
 pip install -e ".[dev]"
-ruff check src tests
+ruff check src tests scripts
+mypy src
 pytest -v
+```
+
+### Windows 单文件 `.exe` 打包与发布
+
+仓库已配置自动化工作流 [`.github/workflows/release.yml`](.github/workflows/release.yml)（内置官方 `adb.exe`、`fastboot.exe`、`AdbWinApi.dll`、`AdbWinUsbApi.dll` 并生成 `SHA256SUMS.txt`）：
+
+- **手动构建测试**：在 GitHub 仓库 → **Actions** → **Release Windows EXE** → **Run workflow**，结束后即可下载 Artifact `alioth-forge-windows-x64`。
+- **正式发布 Release**：推送以 `v` 开头的标签（例如 `git tag v1.0.0 && git push origin v1.0.0`），将自动构建 **`alioth-forge.exe`** 并发布到 GitHub Releases。
+
+本地手动打包示例（Windows PowerShell）：
+
+```powershell
+pyinstaller --noconfirm --clean --onefile --console `
+  --name alioth-forge `
+  --paths src `
+  --add-data "build_platform_tools;platform-tools" `
+  scripts/entrypoint.py
 ```
 
 ---

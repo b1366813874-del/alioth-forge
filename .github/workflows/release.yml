@@ -1,0 +1,141 @@
+name: Release Windows EXE
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-exe:
+    name: Build Windows single-file alioth-forge.exe
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install project and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install . pyinstaller
+
+      - name: Download official Google Platform-Tools (core runtime files)
+        run: |
+          $url = "https://dl.google.com/android/repository/platform-tools-latest-windows.zip"
+          $zipPath = Join-Path $env:RUNNER_TEMP "platform-tools-latest-windows.zip"
+          $extractDir = Join-Path $env:RUNNER_TEMP "pt-extract"
+          $bundleDir = Join-Path $PWD "build_platform_tools"
+
+          Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+          if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+
+          if (Test-Path $bundleDir) { Remove-Item -Recurse -Force $bundleDir }
+          New-Item -ItemType Directory -Path $bundleDir | Out-Null
+
+          $coreFiles = @("adb.exe", "fastboot.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll")
+          foreach ($file in $coreFiles) {
+            $src = Join-Path $extractDir "platform-tools\$file"
+            if (-not (Test-Path $src)) {
+              throw "Missing required platform-tools file: $src"
+            }
+            Copy-Item -Path $src -Destination (Join-Path $bundleDir $file) -Force
+          }
+          Get-ChildItem $bundleDir
+
+      - name: Build single-file alioth-forge.exe with PyInstaller
+        run: |
+          $bundleDir = Join-Path $PWD "build_platform_tools"
+          pyinstaller `
+            --noconfirm `
+            --clean `
+            --onefile `
+            --console `
+            --name alioth-forge `
+            --paths src `
+            --add-data "${bundleDir};platform-tools" `
+            scripts/entrypoint.py
+
+      - name: Smoke test dist\alioth-forge.exe
+        run: |
+          $exe = Join-Path $PWD "dist\alioth-forge.exe"
+          if (-not (Test-Path $exe)) {
+            throw "Expected executable not found: $exe"
+          }
+          $ver = & $exe --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "alioth-forge.exe --version exited with $LASTEXITCODE"
+          }
+          Write-Host "Version output: $ver"
+          if ($ver -notmatch "alioth-forge") {
+            throw "Unexpected --version output: $ver"
+          }
+          $toolsOut = (& $exe tools) | Out-String
+          if ($LASTEXITCODE -ne 0) {
+            throw "alioth-forge.exe tools exited with $LASTEXITCODE"
+          }
+          Write-Host $toolsOut
+          if (($toolsOut -notmatch "adb\.exe") -or ($toolsOut -notmatch "fastboot\.exe")) {
+            throw "Bundled adb.exe or fastboot.exe not detected in tools output"
+          }
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          $exe = Join-Path $PWD "dist\alioth-forge.exe"
+          $hash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $line = "$hash  alioth-forge.exe`n"
+          $sumsPath = Join-Path $PWD "dist\SHA256SUMS.txt"
+          [System.IO.File]::WriteAllText($sumsPath, $line, (New-Object System.Text.UTF8Encoding $false))
+          Get-Content $sumsPath
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: alioth-forge-windows-x64
+          path: |
+            dist/alioth-forge.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (tag trigger)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $notes = @'
+          ## Alioth Forge __TAG__ (Windows 单文件离线开箱即用版)
+
+          - **`alioth-forge.exe`**：内置官方 Google Platform-Tools 核心文件（`adb.exe`、`fastboot.exe`、`AdbWinApi.dll`、`AdbWinUsbApi.dll`），无需安装 Python 或额外配置环境变量，双击即可进入中文交互向导。
+          - **`SHA256SUMS.txt`**：用于校验可执行文件完整性：
+            ```powershell
+            Get-FileHash .\alioth-forge.exe -Algorithm SHA256
+            ```
+
+          > **提示**：由于未购买商业代码签名证书，PyInstaller 打包的单文件 `.exe` 可能被 Windows Defender 或 SmartScreen 误报拦截。请先核对 `SHA256SUMS.txt` 哈希值，确认无误后在提示框点击「更多信息 → 仍要运行」，或将程序加入排除项。
+          '@
+          $notes = $notes.Replace("__TAG__", $tag)
+          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          [System.IO.File]::WriteAllText($notesFile, $notes, (New-Object System.Text.UTF8Encoding $false))
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag "dist/alioth-forge.exe" "dist/SHA256SUMS.txt" --clobber
+          } else {
+            gh release create $tag "dist/alioth-forge.exe" "dist/SHA256SUMS.txt" `
+              --title "alioth-forge $tag" `
+              --notes-file $notesFile `
+              --verify-tag
+          }

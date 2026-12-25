@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
+import traceback
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -219,10 +221,51 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _is_frozen() -> bool:
+    """Return True when running inside a PyInstaller-frozen executable."""
+    return bool(getattr(sys, "frozen", False))
+
+
+def _configure_utf8_stdio() -> None:
+    """Best-effort UTF-8 console and stream setup for frozen Windows executables."""
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            kernel32.SetConsoleOutputCP(65001)
+            kernel32.SetConsoleCP(65001)
+        except Exception:
+            pass
+
+    for stream in (sys.stdout, sys.stderr):
+        reconfig = getattr(stream, "reconfigure", None)
+        if callable(reconfig):
+            try:
+                reconfig(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
+def _pause_before_exit() -> None:
+    """Wait for Enter so double-clicked frozen executables do not flash and close."""
+    try:
+        input("\n  按回车键退出...")
+    except (EOFError, OSError):
+        pass
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Parse CLI arguments and dispatch to the selected workflow."""
+    effective_argv = list(sys.argv[1:]) if argv is None else list(argv)
+    frozen = _is_frozen()
+    double_clicked = frozen and len(effective_argv) == 0
+
+    if frozen:
+        _configure_utf8_stdio()
+
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(effective_argv)
 
     console = Console(auto_yes=args.yes)
     runner = CommandRunner(
@@ -292,6 +335,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     except KeyboardInterrupt:
         console.warn("操作已被用户中断。")
         return 130
+    except Exception as exc:
+        if double_clicked:
+            console.error(f"程序运行出错: {exc}")
+            traceback.print_exc(file=console.stream)
+            return 1
+        raise
+    finally:
+        if double_clicked:
+            _pause_before_exit()
 
 
 if __name__ == "__main__":

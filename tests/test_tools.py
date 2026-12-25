@@ -60,6 +60,47 @@ def test_find_platform_tools_custom_dir_precedence(
     assert found.fastboot == custom / f"fastboot{suffix}"
 
 
+def test_find_platform_tools_meipass_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    suffix = ".exe" if os.name == "nt" else ""
+    monkeypatch.setenv("ALIOTH_FORGE_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr("shutil.which", lambda _: None)
+
+    # Create managed dir tools
+    managed = tmp_path / "home" / "platform-tools"
+    managed.mkdir(parents=True)
+    for name in ("adb", "fastboot"):
+        (managed / f"{name}{suffix}").write_bytes(b"managed")
+
+    # Create PyInstaller _MEIPASS bundled tools
+    meipass_root = tmp_path / "mei_bundle"
+    bundled = meipass_root / "platform-tools"
+    bundled.mkdir(parents=True)
+    for name in ("adb", "fastboot"):
+        (bundled / f"{name}{suffix}").write_bytes(b"bundled")
+
+    # Create explicit --tools-dir tools
+    custom = tmp_path / "explicit_tools"
+    custom.mkdir(parents=True)
+    for name in ("adb", "fastboot"):
+        (custom / f"{name}{suffix}").write_bytes(b"custom")
+
+    monkeypatch.setattr("sys._MEIPASS", str(meipass_root), raising=False)
+
+    # _MEIPASS beats managed tools dir
+    found_bundled = find_platform_tools()
+    assert found_bundled.complete
+    assert found_bundled.adb == bundled / f"adb{suffix}"
+    assert found_bundled.fastboot == bundled / f"fastboot{suffix}"
+
+    # Explicit custom_dir (--tools-dir) beats _MEIPASS
+    found_custom = find_platform_tools(custom)
+    assert found_custom.complete
+    assert found_custom.adb == custom / f"adb{suffix}"
+    assert found_custom.fastboot == custom / f"fastboot{suffix}"
+
+
 def test_download_platform_tools_success_and_progress(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

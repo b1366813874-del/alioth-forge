@@ -88,3 +88,89 @@ def test_run_bat_avoids_nested_quotes_and_executes_on_windows() -> None:
         )
         assert proc.returncode == 0, proc.stderr or proc.stdout
         assert __version__ in proc.stdout
+
+
+def test_cli_frozen_double_click_configures_utf8_and_pauses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    reconfig_calls: list[tuple[str, dict[str, object]]] = []
+    paused = {"count": 0}
+
+    class _SpyStream(io.StringIO):
+        def __init__(self, name: str) -> None:
+            super().__init__()
+            self._name = name
+
+        def reconfigure(self, **kwargs: object) -> None:
+            reconfig_calls.append((self._name, dict(kwargs)))
+
+    spy_out = _SpyStream("stdout")
+    spy_err = _SpyStream("stderr")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "stdout", spy_out)
+    monkeypatch.setattr(sys, "stderr", spy_err)
+    monkeypatch.setattr("alioth_forge.cli.run_wizard", lambda ctx: 0)
+    monkeypatch.setattr(
+        "builtins.input",
+        lambda prompt="": paused.__setitem__("count", paused["count"] + 1) or "",
+    )
+
+    assert main([]) == 0
+    assert paused["count"] == 1
+    assert ("stdout", {"encoding": "utf-8", "errors": "replace"}) in reconfig_calls
+    assert ("stderr", {"encoding": "utf-8", "errors": "replace"}) in reconfig_calls
+
+
+def test_cli_frozen_double_click_pauses_on_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    from alioth_forge.exceptions import AliothError
+
+    paused = {"count": 0}
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr("alioth_forge.cli._configure_utf8_stdio", lambda: None)
+    monkeypatch.setattr(
+        "builtins.input",
+        lambda prompt="": paused.__setitem__("count", paused["count"] + 1) or "",
+    )
+
+    def _raise_alioth(ctx: object) -> int:
+        raise AliothError("expected error", hint="check cable")
+
+    monkeypatch.setattr("alioth_forge.cli.run_wizard", _raise_alioth)
+    assert main([]) == 1
+    assert paused["count"] == 1
+
+    def _raise_unexpected(ctx: object) -> int:
+        raise RuntimeError("unexpected crash")
+
+    monkeypatch.setattr("alioth_forge.cli.run_wizard", _raise_unexpected)
+    assert main([]) == 1
+    assert paused["count"] == 2
+
+
+def test_cli_frozen_with_args_does_not_pause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    monkeypatch.setenv("ALIOTH_FORGE_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr("alioth_forge.cli._configure_utf8_stdio", lambda: None)
+
+    def _fail_input(prompt: str = "") -> str:
+        raise AssertionError("frozen CLI with args must not block on input()")
+
+    monkeypatch.setattr("builtins.input", _fail_input)
+    assert main(["--dry-run", "tools"]) == 0
+
+
+def test_pyinstaller_entrypoint_exists() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    entrypoint = repo_root / "scripts" / "entrypoint.py"
+    assert entrypoint.is_file()
+    content = entrypoint.read_text(encoding="utf-8")
+    assert "from alioth_forge.cli import main" in content
+    assert "raise SystemExit(main())" in content
