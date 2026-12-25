@@ -30,6 +30,40 @@ def _prompt_path(ctx: AppContext, label: str, *, default: str = "") -> Path:
         ctx.console.warn("路径不能为空，请重新输入。")
 
 
+def _prompt_choice(
+    ctx: AppContext,
+    label: str,
+    choices: tuple[str, ...],
+    *,
+    default: str,
+) -> str:
+    valid = {c.lower() for c in choices}
+    options_text = "/".join(choices)
+    while True:
+        raw = ctx.console.prompt(f"{label} ({options_text})", default=default).strip().lower()
+        if raw in valid:
+            return raw
+        ctx.console.warn(f"无效选项: {raw}，请输入 {options_text}。")
+
+
+def _prompt_patch_method(ctx: AppContext) -> str:
+    return _prompt_choice(
+        ctx,
+        "修补方式 (adb=自动修补 / app=Magisk App 手动)",
+        ("adb", "app"),
+        default="adb",
+    )
+
+
+def _prompt_slot(ctx: AppContext) -> str:
+    return _prompt_choice(
+        ctx,
+        "目标槽位",
+        ("active", "a", "b", "both"),
+        default="active",
+    )
+
+
 def run_wizard(ctx: AppContext) -> int:
     """Display an interactive menu invoking alioth-forge workflows."""
     while True:
@@ -58,13 +92,17 @@ def run_wizard(ctx: AppContext) -> int:
                 apk_raw = _strip_quotes(
                     ctx.console.prompt("本地 Magisk APK 路径（留空则自动下载最新版）", default="")
                 )
+                method = _prompt_patch_method(ctx)
                 test_boot = ctx.console.confirm(
                     "是否仅执行临时启动测试（不永久写入分区）?", default=False
                 )
+                slot_choice = "active" if test_boot else _prompt_slot(ctx)
                 run_root(
                     ctx,
                     source,
                     magisk_apk=Path(apk_raw) if apk_raw else None,
+                    method=method,
+                    slot_choice=slot_choice,
                     test_boot=test_boot,
                     patch_options=PatchOptions(),
                 )
@@ -78,23 +116,43 @@ def run_wizard(ctx: AppContext) -> int:
                 apk_raw = _strip_quotes(
                     ctx.console.prompt("本地 Magisk APK 路径（留空则自动下载最新版）", default="")
                 )
+                method = _prompt_patch_method(ctx)
                 run_patch(
                     ctx,
                     source,
                     out,
                     magisk_apk=Path(apk_raw) if apk_raw else None,
+                    method=method,
                 )
             elif choice == "5":
                 image = _prompt_path(ctx, "输入待刷入的 boot.img 路径")
                 test_boot = ctx.console.confirm(
                     "是否仅执行临时启动测试 (fastboot boot)?", default=True
                 )
-                run_flash(ctx, image, test_boot=test_boot)
+                slot_choice = "active" if test_boot else _prompt_slot(ctx)
+                run_flash(ctx, image, slot_choice=slot_choice, test_boot=test_boot)
             elif choice == "6":
-                target = ctx.console.prompt(
-                    "输入备份目录路径（或 latest 还原最新备份）", default="latest"
+                restore_mode = _prompt_choice(
+                    ctx,
+                    "还原来源 (backup=历史备份 / image=本地原版镜像)",
+                    ("backup", "image"),
+                    default="backup",
                 )
-                run_restore(ctx, backup_target=target)
+                backup_target: str | None = None
+                image_path: Path | None = None
+                if restore_mode == "image":
+                    image_path = _prompt_path(ctx, "输入原版 boot.img 路径")
+                else:
+                    backup_target = ctx.console.prompt(
+                        "输入备份目录路径（或 latest 还原最新备份）", default="latest"
+                    )
+                slot_choice = _prompt_slot(ctx)
+                run_restore(
+                    ctx,
+                    backup_target=backup_target,
+                    image_path=image_path,
+                    slot_choice=slot_choice,
+                )
             elif choice == "7":
                 do_dl = ctx.console.confirm(
                     "是否自动下载/更新官方 Google Platform-Tools?", default=False

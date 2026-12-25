@@ -111,9 +111,10 @@ class CommandRunner:
         )
 
         if check and result.returncode != 0:
-            snippet = (result.stderr or result.stdout).strip()
-            if len(snippet) > 400:
-                snippet = snippet[:400] + "..."
+            snippet = result.combined_output.strip()
+            max_chars = 800
+            if len(snippet) > max_chars:
+                snippet = "..." + snippet[-max_chars:]
             detail = f"\n{snippet}" if snippet else ""
             raise CommandExecutionError(
                 f"命令执行失败 (exit {result.returncode}): {rendered}{detail}",

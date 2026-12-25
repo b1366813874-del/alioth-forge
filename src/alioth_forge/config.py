@@ -64,9 +64,3 @@ def get_platform_key() -> str:
         return "darwin"
     return "linux"
 
-
-# Module-level default snapshots (call get_* helpers when env override may change dynamically).
-APP_HOME = get_app_home()
-TOOLS_DIR = get_tools_dir()
-CACHE_DIR = get_cache_dir()
-BACKUP_DIR = get_backup_dir()

@@ -22,6 +22,8 @@ jobs:
             python-version: "3.12"
           - os: windows-latest
             python-version: "3.12"
+          - os: macos-latest
+            python-version: "3.12"
 
     steps:
       - name: Check out repository
@@ -37,6 +39,9 @@ jobs:
 
       - name: Lint with ruff
         run: ruff check src tests
+
+      - name: Type-check with mypy
+        run: mypy src
 
       - name: Run tests with pytest
         run: pytest -v

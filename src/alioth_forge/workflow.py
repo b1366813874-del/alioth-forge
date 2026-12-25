@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import re
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
 from alioth_forge.backup import BackupManager, BackupRecord
-from alioth_forge.bootimg import inspect_boot_image, sha256_file
+from alioth_forge.bootimg import BootImageInfo, inspect_boot_image, sha256_file
 from alioth_forge.config import (
     CODENAME_LABELS,
     get_backup_dir,
@@ -16,7 +17,10 @@ from alioth_forge.config import (
 )
 from alioth_forge.console import Console
 from alioth_forge.device import (
+    AdbDeviceInfo,
+    ConnectedDevice,
     DeviceManager,
+    FastbootDeviceInfo,
     verify_alioth_codename,
     verify_bootloader_unlocked,
 )
@@ -32,6 +36,7 @@ from alioth_forge.magisk import (
     PatchOptions,
     download_magisk_apk,
     fetch_latest_magisk_release,
+    install_magisk_apk,
     patch_boot_via_adb,
     patch_boot_via_app,
 )
@@ -100,6 +105,70 @@ def _report_codename(ctx: AppContext, codename: str) -> None:
         ctx.console.info(f"检测到同源兼容机型: {codename} ({CODENAME_LABELS['aliothin']})")
     else:
         ctx.console.warn(f"已通过 --force-device 强制忽略机型校验: {codename}")
+
+
+def _ensure_bootloader_fastboot(
+    ctx: AppContext,
+    device_mgr: DeviceManager,
+    serial: str,
+) -> tuple[ConnectedDevice, FastbootDeviceInfo]:
+    """Intercept userspace fastbootd and switch back to bootloader fastboot."""
+    fb_info = device_mgr.get_fastboot_info(serial)
+    if not ctx.runner.dry_run and fb_info.is_userspace:
+        ctx.console.warn(
+            "检测到设备当前处于用户态 Fastbootd (is-userspace=yes)，"
+            "即将自动切换回底层 Bootloader Fastboot..."
+        )
+        device_mgr.fastboot_reboot_bootloader(serial)
+        conn = device_mgr.wait_for_fastboot(serial=serial, timeout=60)
+        fb_info = device_mgr.get_fastboot_info(conn.serial)
+        if fb_info.is_userspace:
+            raise DeviceNotFoundError(
+                "自动切回 Bootloader Fastboot 失败，设备仍处于 Fastbootd。",
+                hint="请手动长按「电源键 + 音量减」进入底层 Fastboot（兔子/FASTBOOT 界面）后重试。",
+            )
+        return conn, fb_info
+    return ConnectedDevice(serial=serial, mode="fastboot"), fb_info
+
+
+def _check_boot_image_compatibility(
+    ctx: AppContext,
+    adb_info: AdbDeviceInfo,
+    boot_info: BootImageInfo,
+) -> bool:
+    """Compare boot.img OS version & security patch against running Android system."""
+    mismatches: list[str] = []
+
+    img_ver = boot_info.os_version_str.strip()
+    dev_ver = adb_info.android_version.strip()
+    if img_ver and img_ver != "unknown" and dev_ver and dev_ver != "unknown":
+        img_major = img_ver.split(".", 1)[0]
+        dev_major = dev_ver.split(".", 1)[0]
+        if img_major != dev_major:
+            mismatches.append(
+                f"Android 主版本不一致: boot.img={img_ver} vs 设备当前={dev_ver}"
+            )
+
+    img_patch = boot_info.os_patch_level.strip()[:7]
+    dev_patch = adb_info.security_patch.strip()[:7]
+    patch_re = re.compile(r"^\d{4}-\d{2}$")
+    if patch_re.match(img_patch) and patch_re.match(dev_patch) and img_patch != dev_patch:
+        mismatches.append(
+            f"安全补丁月份不一致: boot.img={img_patch} vs 设备当前={dev_patch}"
+        )
+
+    if not mismatches:
+        return True
+
+    ctx.console.warn(
+        "警告：检测到 boot.img 与当前设备系统版本存在差异，强行刷入可能导致卡开机/变砖！"
+    )
+    for item in mismatches:
+        ctx.console.warn(f"  - {item}")
+    return ctx.console.confirm(
+        "boot.img 与设备当前系统版本不一致，仍要强行继续吗?",
+        default=False,
+    )
 
 
 def run_tools(ctx: AppContext, *, download: bool = False) -> int:
@@ -206,6 +275,7 @@ def run_doctor(ctx: AppContext) -> int:
                 "系统版本",
                 f"{sys_label} | Android {info.android_version} (API {info.api_level})",
             ),
+            ("安全补丁", info.security_patch or "unknown"),
             ("内部版本号", info.build_incremental or "unknown"),
             ("内核版本", info.kernel or "unknown"),
             ("CPU 架构", info.abi),
@@ -250,6 +320,10 @@ def run_doctor(ctx: AppContext) -> int:
             ("boot 分区 A/B", ab_status),
         ]
         ctx.console.kv_table("Fastboot 设备信息", rows)
+        if fb.is_userspace:
+            checklist.append(
+                ("Fastboot 模式", "WARN (当前处于用户态 Fastbootd，刷入前需切回 Bootloader)")
+            )
         try:
             _report_codename(ctx, fb.product)
             checklist.append(("机型匹配", "PASS"))
@@ -322,6 +396,10 @@ def run_patch(
         sha_short = extraction.boot_info.sha256[:16]
         ctx.console.ok(f"已准备原版 boot.img ({extraction.source_kind}, SHA-256: {sha_short}...)")
 
+        if not _check_boot_image_compatibility(ctx, adb_info, extraction.boot_info):
+            ctx.console.warn("已取消修补。")
+            return 0
+
         apk_path, label = _resolve_magisk_apk(ctx, magisk_apk, magisk_version)
         ctx.console.info(f"开始使用 Magisk ({label}, method={method}) 修补 boot.img...")
         if method == "app":
@@ -392,6 +470,7 @@ def run_root(
             ("序列号", adb_info.serial),
             ("机型 / 代号", f"{adb_info.model} / {adb_info.device}"),
             ("系统", f"{adb_info.miui_or_hyperos or 'AOSP'} (Android {adb_info.android_version})"),
+            ("安全补丁", adb_info.security_patch or "unknown"),
             ("内部版本", adb_info.build_incremental or "unknown"),
             ("当前槽位", adb_info.active_slot or "unknown"),
         ],
@@ -419,6 +498,10 @@ def run_root(
             f"提取完成 ({extraction.source_kind}) | header v{extraction.boot_info.header_version} "
             f"| SHA-256: {extraction.boot_info.sha256[:16]}..."
         )
+        if not _check_boot_image_compatibility(ctx, adb_info, extraction.boot_info):
+            ctx.console.warn("已取消操作。")
+            return 0
+
         backup_record: BackupRecord | None = None
         if ctx.runner.dry_run:
             ctx.console.info("[DRY-RUN] 将把原版 boot.img 备份至 ~/.alioth-forge/backups/")
@@ -436,7 +519,7 @@ def run_root(
         apk_path, magisk_label = _resolve_magisk_apk(ctx, magisk_apk, magisk_version)
         if not skip_app_install and method == "adb":
             ctx.console.info("正在安装/更新 Magisk Manager APK...")
-            device_mgr.adb_cmd(conn.serial, "install", "-r", str(apk_path), timeout=120)
+            install_magisk_apk(device_mgr, conn.serial, apk_path)
             ctx.console.ok("Magisk Manager 已就绪")
         elif skip_app_install:
             ctx.console.info("已跳过安装 Magisk Manager APK (--skip-app-install)")
@@ -486,11 +569,13 @@ def run_root(
             return 0
 
         device_mgr.reboot_to_bootloader(conn.serial)
-        fb_conn = device_mgr.wait_for_fastboot(timeout=60)
-        fb_info = device_mgr.get_fastboot_info(fb_conn.serial)
+        fb_conn = device_mgr.wait_for_fastboot(serial=conn.serial, timeout=60)
+        fb_conn, fb_info = _ensure_bootloader_fastboot(ctx, device_mgr, fb_conn.serial)
         if not ctx.runner.dry_run:
             _report_codename(ctx, fb_info.product)
-            verify_bootloader_unlocked(fb_info.unlocked, context="fastboot")
+            verify_bootloader_unlocked(
+                fb_info.unlocked, context="fastboot", console=ctx.console
+            )
         ctx.console.ok(
             f"Fastboot 就绪: product={fb_info.product or 'alioth'}, "
             f"slot={fb_info.current_slot or adb_info.active_slot or 'a'}"
@@ -581,14 +666,14 @@ def run_flash(
         if not ctx.console.confirm("设备当前在 ADB 模式，是否自动重启到 Fastboot?", default=True):
             return 0
         device_mgr.reboot_to_bootloader(conn.serial)
-        conn = device_mgr.wait_for_fastboot(timeout=60)
+        conn = device_mgr.wait_for_fastboot(serial=conn.serial, timeout=60)
     elif conn.mode != "fastboot":
         raise DeviceNotFoundError(f"当前设备模式不支持刷入: {conn.mode}")
 
-    fb_info = device_mgr.get_fastboot_info(conn.serial)
+    conn, fb_info = _ensure_bootloader_fastboot(ctx, device_mgr, conn.serial)
     if not ctx.runner.dry_run:
         _report_codename(ctx, fb_info.product)
-        verify_bootloader_unlocked(fb_info.unlocked, context="fastboot")
+        verify_bootloader_unlocked(fb_info.unlocked, context="fastboot", console=ctx.console)
 
     if test_boot:
         if not ctx.console.confirm("确认执行临时启动 (fastboot boot)?", default=True):
@@ -652,14 +737,14 @@ def run_restore(
         if not ctx.console.confirm(restore_prompt, default=True):
             return 0
         device_mgr.reboot_to_bootloader(conn.serial)
-        conn = device_mgr.wait_for_fastboot(timeout=60)
+        conn = device_mgr.wait_for_fastboot(serial=conn.serial, timeout=60)
     elif conn.mode != "fastboot":
         raise DeviceNotFoundError(f"当前设备模式不支持还原: {conn.mode}")
 
-    fb_info = device_mgr.get_fastboot_info(conn.serial)
+    conn, fb_info = _ensure_bootloader_fastboot(ctx, device_mgr, conn.serial)
     if not ctx.runner.dry_run:
         _report_codename(ctx, fb_info.product)
-        verify_bootloader_unlocked(fb_info.unlocked, context="fastboot")
+        verify_bootloader_unlocked(fb_info.unlocked, context="fastboot", console=ctx.console)
 
     target_slot = _resolve_slot_target(slot_choice, fb_info.current_slot or suggested_slot)
     if fb_info.has_slot_boot is False:

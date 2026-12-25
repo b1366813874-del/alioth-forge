@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import posixpath
+import shlex
 import shutil
 import tempfile
 import urllib.error
@@ -21,7 +23,7 @@ from alioth_forge.config import (
 )
 from alioth_forge.console import Console
 from alioth_forge.device import DeviceManager
-from alioth_forge.exceptions import MagiskError
+from alioth_forge.exceptions import CommandExecutionError, MagiskError
 
 
 @dataclass(slots=True)
@@ -54,8 +56,18 @@ class PatchOptions:
             f"RECOVERYMODE={'true' if self.recovery_mode else 'false'}",
         ]
         if self.preinit_device.strip():
-            envs.append(f"PREINITDEVICE={self.preinit_device.strip()}")
+            envs.append(f"PREINITDEVICE={shlex.quote(self.preinit_device.strip())}")
         return envs
+
+
+def _github_headers(*, accept: str | None = None) -> dict[str, str]:
+    headers: dict[str, str] = {"User-Agent": "alioth-forge/1.0"}
+    if accept:
+        headers["Accept"] = accept
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
 
 
 def fetch_latest_magisk_release(version: str | None = None) -> MagiskRelease:
@@ -68,18 +80,35 @@ def fetch_latest_magisk_release(version: str | None = None) -> MagiskRelease:
 
     req = urllib.request.Request(
         url,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": "alioth-forge/1.0",
-        },
+        headers=_github_headers(accept="application/vnd.github+json"),
     )
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.URLError as exc:
+    except urllib.error.HTTPError as exc:
+        if exc.code in (403, 429):
+            raise MagiskError(
+                f"请求 GitHub API 受限 (HTTP {exc.code}): {exc.reason}",
+                hint=(
+                    "可能触发了 GitHub 匿名速率限制。"
+                    "请设置环境变量 GITHUB_TOKEN、配置代理/镜像 (HTTPS_PROXY/HTTP_PROXY)，"
+                    "或手动下载后使用 --magisk-apk 指定本地 APK。"
+                ),
+            ) from exc
+        raise MagiskError(
+            f"无法连接 GitHub 获取 Magisk 版本信息 (HTTP {exc.code}): {exc}",
+            hint=(
+                "请检查网络连接、代理 (HTTPS_PROXY/HTTP_PROXY) 或 GitHub 镜像，"
+                "也可使用 --magisk-apk 指定本地已下载的 Magisk APK。"
+            ),
+        ) from exc
+    except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
         raise MagiskError(
             f"无法连接 GitHub 获取 Magisk 版本信息: {exc}",
-            hint="请检查网络连接，或使用 --magisk-apk 指定本地已下载的 Magisk APK。",
+            hint=(
+                "请检查网络连接、代理 (HTTPS_PROXY/HTTP_PROXY) 或 GitHub 镜像，"
+                "也可使用 --magisk-apk 指定本地已下载的 Magisk APK。"
+            ),
         ) from exc
 
     tag = str(payload.get("tag_name") or "")
@@ -117,24 +146,40 @@ def fetch_latest_magisk_release(version: str | None = None) -> MagiskRelease:
 
 
 def download_magisk_apk(release: MagiskRelease, cache_dir: Path) -> Path:
-    """Download and cache a Magisk APK if not already present."""
+    """Download and cache a Magisk APK if not already present and valid."""
     cache_dir.mkdir(parents=True, exist_ok=True)
     target = cache_dir / release.apk_name
-    if target.is_file() and target.stat().st_size > 0:
-        return target
+    if target.is_file():
+        if target.stat().st_size > 0 and zipfile.is_zipfile(target):
+            return target
+        target.unlink(missing_ok=True)
 
     tmp_path = target.with_suffix(".apk.part")
-    req = urllib.request.Request(release.download_url, headers={"User-Agent": "alioth-forge/1.0"})
+    req = urllib.request.Request(release.download_url, headers=_github_headers())
     try:
         with urllib.request.urlopen(req, timeout=120) as resp, open(tmp_path, "wb") as out:
             shutil.copyfileobj(resp, out, length=256 * 1024)
+        if not zipfile.is_zipfile(tmp_path):
+            tmp_path.unlink(missing_ok=True)
+            raise MagiskError(
+                f"下载的 Magisk APK 不是有效的 ZIP/APK 文件: {release.apk_name}",
+                hint=(
+                    "请检查代理/镜像是否返回了错误页面，"
+                    "或手动从官方 Releases 下载后使用 --magisk-apk 指定。"
+                ),
+            )
         tmp_path.replace(target)
+    except MagiskError:
+        raise
     except (urllib.error.URLError, OSError) as exc:
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
         raise MagiskError(
             f"下载 Magisk APK 失败: {exc}",
-            hint="请检查网络，或手动下载后使用 --magisk-apk 指定本地 APK。",
+            hint=(
+                "请检查网络连接、代理 (HTTPS_PROXY/HTTP_PROXY) 或 GitHub 镜像，"
+                "也可设置 GITHUB_TOKEN 或使用 --magisk-apk 指定本地 APK。"
+            ),
         ) from exc
     return target
 
@@ -217,6 +262,24 @@ def unpack_magisk_apk(apk_path: Path, staging_dir: Path, abi: str = "arm64-v8a")
     return staging_root
 
 
+def install_magisk_apk(device: DeviceManager, serial: str, apk_path: Path) -> None:
+    """Install or update Magisk Manager APK with Xiaomi restriction guidance."""
+    try:
+        device.adb_cmd(serial, "install", "-r", str(apk_path), timeout=120)
+    except CommandExecutionError as exc:
+        combined = f"{exc.message}\n{exc.stdout}\n{exc.stderr}"
+        if "INSTALL_FAILED_USER_RESTRICTED" in combined:
+            raise MagiskError(
+                "安装 Magisk Manager APK 被小米系统拦截 (INSTALL_FAILED_USER_RESTRICTED)。",
+                hint=(
+                    "请在手机「设置 → 更多设置 → 开发者选项」中开启「USB 安装」"
+                    "（需插卡并登录小米账号）并在弹窗点击允许；"
+                    "或手动在手机安装 Magisk APK 后，附加 --skip-app-install 跳过自动安装重试。"
+                ),
+            ) from exc
+        raise
+
+
 def patch_boot_via_adb(
     device: DeviceManager,
     serial: str,
@@ -245,16 +308,33 @@ def patch_boot_via_adb(
                 f"rm -rf {REMOTE_WORK_DIR} && mkdir -p {REMOTE_WORK_DIR}",
             )
 
-            # Push staged Magisk scripts and binaries.
-            for item in sorted(staging.iterdir()):
-                if item.is_file():
-                    device.adb_cmd(
-                        serial,
-                        "push",
-                        str(item),
-                        f"{REMOTE_WORK_DIR}/{item.name}",
-                        timeout=60,
-                    )
+            staged_files = sorted(
+                (item for item in staging.rglob("*") if item.is_file()),
+                key=lambda p: p.relative_to(staging).as_posix(),
+            )
+            subdirs = sorted(
+                {
+                    item.relative_to(staging).parent.as_posix()
+                    for item in staged_files
+                    if item.relative_to(staging).parent != Path(".")
+                }
+            )
+            if subdirs:
+                mkdir_targets = " ".join(
+                    shlex.quote(f"{REMOTE_WORK_DIR}/{subdir}") for subdir in subdirs
+                )
+                device.adb_cmd(serial, "shell", f"mkdir -p {mkdir_targets}")
+
+            # Push staged Magisk scripts, binaries, and nested asset directories.
+            for item in staged_files:
+                rel_posix = item.relative_to(staging).as_posix()
+                device.adb_cmd(
+                    serial,
+                    "push",
+                    str(item),
+                    f"{REMOTE_WORK_DIR}/{rel_posix}",
+                    timeout=60,
+                )
 
             remote_boot = f"{REMOTE_WORK_DIR}/stock_boot.img"
             device.adb_cmd(serial, "push", str(boot_img), remote_boot, timeout=120)
@@ -262,7 +342,7 @@ def patch_boot_via_adb(
             env_str = " ".join(opts.to_env_assignments())
             shell_cmd = (
                 f"cd {REMOTE_WORK_DIR} && "
-                f"chmod 755 * && "
+                f"chmod -R 755 . && "
                 f"{env_str} sh ./boot_patch.sh ./stock_boot.img"
             )
             device.adb_cmd(serial, "shell", shell_cmd, timeout=180)
@@ -318,7 +398,7 @@ def patch_boot_via_app(
     remote_stock = f"{DEVICE_DOWNLOAD_DIR}/alioth_stock_boot.img"
 
     console.info("正在安装 Magisk Manager APK...")
-    device.adb_cmd(serial, "install", "-r", str(apk_path), timeout=120)
+    install_magisk_apk(device, serial, apk_path)
 
     before_files = _list_remote_patched_files(device, serial)
 

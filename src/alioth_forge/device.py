@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Literal
 
 from alioth_forge.config import CODENAME_LABELS, COMPATIBLE_CODENAMES, MAGISK_PACKAGE_NAME
+from alioth_forge.console import Console
 from alioth_forge.exceptions import (
     BootloaderLockedError,
     DeviceGuardError,
@@ -17,7 +18,7 @@ from alioth_forge.exceptions import (
     MultipleDevicesError,
     ToolNotFoundError,
 )
-from alioth_forge.runner import CommandRunner
+from alioth_forge.runner import CommandResult, CommandRunner
 
 DeviceMode = Literal["adb", "fastboot", "unauthorized", "recovery", "sideload", "offline"]
 
@@ -50,6 +51,7 @@ class AdbDeviceInfo:
     verified_boot_state: str
     magisk_installed: bool
     has_su: bool
+    security_patch: str = ""
 
 
 @dataclass(slots=True)
@@ -158,8 +160,13 @@ def verify_alioth_codename(codename: str, *, force: bool = False) -> bool:
     )
 
 
-def verify_bootloader_unlocked(unlocked: bool | None, *, context: str = "fastboot") -> None:
-    """Raise BootloaderLockedError if the bootloader is explicitly reported as locked."""
+def verify_bootloader_unlocked(
+    unlocked: bool | None,
+    *,
+    context: str = "fastboot",
+    console: Console | None = None,
+) -> None:
+    """Guard bootloader unlock state; warn and confirm if unknown in Fastboot."""
     if unlocked is False:
         raise BootloaderLockedError(
             f"Bootloader 当前处于锁定状态（检测源: {context}），无法刷入修改后的 boot 镜像。",
@@ -170,6 +177,25 @@ def verify_bootloader_unlocked(unlocked: bool | None, *, context: str = "fastboo
                 "  3. 解锁完成后再重新运行 alioth-forge。"
             ),
         )
+    if unlocked is None and context == "fastboot":
+        if console is not None:
+            console.warn(
+                "无法在 Fastboot 阶段确认 Bootloader 解锁状态 (getvar unlocked 返回未知)。"
+            )
+            confirmed = console.confirm(
+                "Bootloader 状态未知，强行继续存在风险，确认设备已解锁并继续?",
+                default=False,
+            )
+            if not confirmed:
+                raise BootloaderLockedError(
+                    "Fastboot 未能确认 Bootloader 已解锁，已取消操作。",
+                    hint="请先在手机确认解锁状态，或执行 fastboot getvar unlocked 核实。",
+                )
+        else:
+            raise BootloaderLockedError(
+                "无法在 Fastboot 阶段确认 Bootloader 解锁状态 (getvar unlocked 返回未知)。",
+                hint="请在交互模式下确认或执行 fastboot getvar unlocked 核实。",
+            )
 
 
 class DeviceManager:
@@ -211,7 +237,7 @@ class DeviceManager:
         timeout: float | None = 120,
         check: bool = True,
         allow_in_dry_run: bool = False,
-    ):
+    ) -> CommandResult:
         adb = self._require_adb()
         cmd = [str(adb)]
         target = serial or self.serial
@@ -232,7 +258,7 @@ class DeviceManager:
         timeout: float | None = 120,
         check: bool = True,
         allow_in_dry_run: bool = False,
-    ):
+    ) -> CommandResult:
         fb = self._require_fastboot()
         cmd = [str(fb)]
         target = serial or self.serial
@@ -323,42 +349,44 @@ class DeviceManager:
         return res.stdout.strip() if res.returncode == 0 else ""
 
     def get_adb_info(self, serial: str) -> AdbDeviceInfo:
-        """Collect system identity, slot, bootloader state, and root status via ADB."""
-        model = self._getprop(serial, "ro.product.model")
-        device = self._getprop(serial, "ro.product.device")
-        product = self._getprop(serial, "ro.product.name")
-        android_version = self._getprop(serial, "ro.build.version.release")
-        api_level = self._getprop(serial, "ro.build.version.sdk")
-        build_incremental = self._getprop(serial, "ro.build.version.incremental")
-        hyperos_ver = self._getprop(serial, "ro.mi.os.version.name")
-        miui_ver = self._getprop(serial, "ro.miui.ui.version.name")
-        abi = self._getprop(serial, "ro.product.cpu.abi") or "arm64-v8a"
-        slot_raw = self._getprop(serial, "ro.boot.slot_suffix")
-        flash_locked_raw = self._getprop(serial, "ro.boot.flash.locked")
-        vb_state = self._getprop(serial, "ro.boot.verifiedbootstate")
-
-        kernel_res = self.adb_cmd(
-            serial, "shell", "uname", "-r", check=False, allow_in_dry_run=True, timeout=15
+        """Collect system identity, slot, bootloader state, and root status in one shell call."""
+        script = (
+            "printf 'model=%s\\n' \"$(getprop ro.product.model)\"; "
+            "printf 'device=%s\\n' \"$(getprop ro.product.device)\"; "
+            "printf 'product=%s\\n' \"$(getprop ro.product.name)\"; "
+            "printf 'android_version=%s\\n' \"$(getprop ro.build.version.release)\"; "
+            "printf 'api_level=%s\\n' \"$(getprop ro.build.version.sdk)\"; "
+            "printf 'security_patch=%s\\n' \"$(getprop ro.build.version.security_patch)\"; "
+            "printf 'build_incremental=%s\\n' \"$(getprop ro.build.version.incremental)\"; "
+            "printf 'hyperos_ver=%s\\n' \"$(getprop ro.mi.os.version.name)\"; "
+            "printf 'miui_ver=%s\\n' \"$(getprop ro.miui.ui.version.name)\"; "
+            "printf 'abi=%s\\n' \"$(getprop ro.product.cpu.abi)\"; "
+            "printf 'slot_raw=%s\\n' \"$(getprop ro.boot.slot_suffix)\"; "
+            "printf 'flash_locked=%s\\n' \"$(getprop ro.boot.flash.locked)\"; "
+            "printf 'vb_state=%s\\n' \"$(getprop ro.boot.verifiedbootstate)\"; "
+            "printf 'kernel=%s\\n' \"$(uname -r 2>/dev/null || true)\"; "
+            f"printf 'magisk_path=%s\\n' \"$(pm path {MAGISK_PACKAGE_NAME} 2>/dev/null "
+            "| head -n 1 || true)\"; "
+            "printf 'su_path=%s\\n' \"$(which su 2>/dev/null || true)\""
         )
-        kernel = kernel_res.stdout.strip() if kernel_res.returncode == 0 else ""
-
-        pm_res = self.adb_cmd(
+        res = self.adb_cmd(
             serial,
             "shell",
-            "pm",
-            "path",
-            MAGISK_PACKAGE_NAME,
+            script,
             check=False,
             allow_in_dry_run=True,
-            timeout=15,
+            timeout=20,
         )
-        magisk_installed = pm_res.returncode == 0 and "package:" in pm_res.stdout
+        props: dict[str, str] = {}
+        if res.returncode == 0:
+            for raw_line in res.stdout.splitlines():
+                line = raw_line.strip()
+                if "=" in line:
+                    key, value = line.split("=", 1)
+                    props[key.strip()] = value.strip()
 
-        su_res = self.adb_cmd(
-            serial, "shell", "which", "su", check=False, allow_in_dry_run=True, timeout=15
-        )
-        has_su = su_res.returncode == 0 and bool(su_res.stdout.strip())
-
+        device = props.get("device", "")
+        flash_locked_raw = props.get("flash_locked", "")
         if flash_locked_raw == "1":
             bl_locked: bool | None = True
         elif flash_locked_raw == "0":
@@ -368,20 +396,21 @@ class DeviceManager:
 
         return AdbDeviceInfo(
             serial=serial,
-            model=model or CODENAME_LABELS.get(device.lower(), "unknown"),
+            model=props.get("model") or CODENAME_LABELS.get(device.lower(), "unknown"),
             device=device,
-            product=product,
-            android_version=android_version,
-            api_level=api_level,
-            build_incremental=build_incremental,
-            miui_or_hyperos=hyperos_ver or miui_ver,
-            kernel=kernel,
-            abi=abi,
-            active_slot=normalize_slot(slot_raw),
+            product=props.get("product", ""),
+            android_version=props.get("android_version", ""),
+            api_level=props.get("api_level", ""),
+            build_incremental=props.get("build_incremental", ""),
+            miui_or_hyperos=props.get("hyperos_ver") or props.get("miui_ver", ""),
+            kernel=props.get("kernel", ""),
+            abi=props.get("abi") or "arm64-v8a",
+            active_slot=normalize_slot(props.get("slot_raw", "")),
             bootloader_locked=bl_locked,
-            verified_boot_state=vb_state,
-            magisk_installed=magisk_installed,
-            has_su=has_su,
+            verified_boot_state=props.get("vb_state", ""),
+            magisk_installed="package:" in props.get("magisk_path", ""),
+            has_su=bool(props.get("su_path", "")),
+            security_patch=props.get("security_patch", ""),
         )
 
     def _getvar(self, serial: str, var_name: str) -> str:
@@ -415,14 +444,31 @@ class DeviceManager:
     def reboot_to_bootloader(self, serial: str) -> None:
         self.adb_cmd(serial, "reboot", "bootloader", timeout=30)
 
-    def wait_for_fastboot(self, timeout: float = 60, poll_interval: float = 2.0) -> ConnectedDevice:
+    def fastboot_reboot_bootloader(self, serial: str) -> None:
+        """Switch from userspace fastbootd back into bootloader fastboot."""
+        self.fastboot_cmd(serial, "reboot", "bootloader", timeout=30)
+
+    def wait_for_fastboot(
+        self,
+        serial: str | None = None,
+        *,
+        timeout: float = 60,
+        poll_interval: float = 2.0,
+    ) -> ConnectedDevice:
+        target = serial or self.serial
         if self.runner.dry_run:
-            return ConnectedDevice(serial=self.serial or "DRYRUN-SERIAL", mode="fastboot")
+            return ConnectedDevice(serial=target or "DRYRUN-SERIAL", mode="fastboot")
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             devices = self.list_fastboot_devices()
-            if self.serial:
-                devices = [d for d in devices if d.serial == self.serial]
+            if target:
+                devices = [d for d in devices if d.serial == target]
+            elif len(devices) > 1:
+                listing = ", ".join(f"{d.serial}({d.mode})" for d in devices)
+                raise MultipleDevicesError(
+                    f"检测到多个 Fastboot 设备: {listing}",
+                    hint="请拔出多余设备，或使用 --serial <序列号> 指定目标 Redmi K40。",
+                )
             if devices:
                 return devices[0]
             time.sleep(poll_interval)

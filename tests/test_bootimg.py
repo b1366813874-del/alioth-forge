@@ -24,7 +24,7 @@ def test_inspect_boot_image_v3(tmp_path: Path) -> None:
         kernel_size=111111,
         ramdisk_size=22222,
         os_version_raw=pack_os_version(13, 0, 0, 2025, 10),
-        total_size=8192,
+        total_size=4096 + 111111 + 22222 + 100,
     )
     img = tmp_path / "boot.img"
     img.write_bytes(raw)
@@ -46,7 +46,7 @@ def test_inspect_boot_image_v2(tmp_path: Path) -> None:
         ramdisk_size=4444,
         page_size=2048,
         os_version_raw=pack_os_version(11, 0, 0, 2021, 5),
-        total_size=4096,
+        total_size=2048 + 3333 + 4444 + 64,
     )
     img = tmp_path / "boot_v2.img"
     img.write_bytes(raw)
@@ -62,7 +62,7 @@ def test_inspect_boot_image_v2(tmp_path: Path) -> None:
 
 def test_inspect_boot_image_rejects_bad_magic(tmp_path: Path) -> None:
     img = tmp_path / "bad.img"
-    img.write_bytes(make_boot_image(magic=b"NOTBOOT!", total_size=4096))
+    img.write_bytes(make_boot_image(magic=b"NOTBOOT!", total_size=8192))
     with pytest.raises(BootImageError, match="魔数"):
         inspect_boot_image(img, check_size=False)
 
@@ -74,15 +74,35 @@ def test_inspect_boot_image_rejects_truncated(tmp_path: Path) -> None:
         inspect_boot_image(img, check_size=False)
 
 
+def test_inspect_boot_image_rejects_declared_size_truncation(tmp_path: Path) -> None:
+    img = tmp_path / "truncated_payload.img"
+    img.write_bytes(
+        make_boot_image(header_version=3, kernel_size=10000, ramdisk_size=5000, total_size=8192)
+    )
+    with pytest.raises(BootImageError, match="截断"):
+        inspect_boot_image(img, check_size=False)
+
+
+def test_inspect_boot_image_rejects_zero_page_size(tmp_path: Path) -> None:
+    img = tmp_path / "zero_page.img"
+    img.write_bytes(
+        make_boot_image(
+            header_version=2, page_size=0, kernel_size=100, ramdisk_size=50, total_size=4096
+        )
+    )
+    with pytest.raises(BootImageError, match="page_size"):
+        inspect_boot_image(img, check_size=False)
+
+
 def test_inspect_boot_image_rejects_size_out_of_range(tmp_path: Path) -> None:
     img = tmp_path / "small.img"
-    img.write_bytes(make_boot_image(total_size=4096))
+    img.write_bytes(make_boot_image(total_size=8192))
     with pytest.raises(BootImageError, match="大小异常"):
         inspect_boot_image(img, check_size=True)
 
 
 def test_inspect_boot_image_rejects_unsupported_header_version(tmp_path: Path) -> None:
     img = tmp_path / "v9.img"
-    img.write_bytes(make_boot_image(header_version=9, total_size=4096))
+    img.write_bytes(make_boot_image(header_version=9, total_size=8192))
     with pytest.raises(BootImageError, match="不支持的 boot 镜像 header 版本"):
         inspect_boot_image(img, check_size=False)

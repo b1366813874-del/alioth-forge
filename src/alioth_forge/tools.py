@@ -6,6 +6,7 @@ import os
 import shutil
 import stat
 import tempfile
+import urllib.error
 import urllib.request
 import zipfile
 from collections.abc import Callable
@@ -13,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from alioth_forge.config import PLATFORM_TOOLS_URLS, get_platform_key, get_tools_dir
-from alioth_forge.exceptions import ToolNotFoundError
+from alioth_forge.exceptions import AliothError, ToolNotFoundError
 from alioth_forge.runner import CommandRunner
 
 
@@ -112,25 +113,36 @@ def download_platform_tools(
     platform_key = get_platform_key()
     url = PLATFORM_TOOLS_URLS[platform_key]
     target_parent = (dest_dir or get_tools_dir().parent).resolve()
-    target_parent.mkdir(parents=True, exist_ok=True)
 
-    with tempfile.TemporaryDirectory(prefix="alioth_pt_") as tmp:
-        zip_path = Path(tmp) / f"platform-tools-{platform_key}.zip"
-        req = urllib.request.Request(url, headers={"User-Agent": "alioth-forge/1.0"})
-        with urllib.request.urlopen(req, timeout=120) as resp, open(zip_path, "wb") as out:
-            total = int(resp.headers.get("Content-Length") or 0)
-            downloaded = 0
-            while True:
-                chunk = resp.read(256 * 1024)
-                if not chunk:
-                    break
-                out.write(chunk)
-                downloaded += len(chunk)
-                if progress_cb is not None:
-                    progress_cb(downloaded, total)
+    try:
+        target_parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="alioth_pt_") as tmp:
+            zip_path = Path(tmp) / f"platform-tools-{platform_key}.zip"
+            req = urllib.request.Request(url, headers={"User-Agent": "alioth-forge/1.0"})
+            with urllib.request.urlopen(req, timeout=120) as resp, open(zip_path, "wb") as out:
+                total = int(resp.headers.get("Content-Length") or 0)
+                downloaded = 0
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    downloaded += len(chunk)
+                    if progress_cb is not None:
+                        progress_cb(downloaded, total)
 
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            _safe_extract_zip(zf, target_parent)
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                _safe_extract_zip(zf, target_parent)
+    except AliothError:
+        raise
+    except (urllib.error.URLError, OSError, zipfile.BadZipFile) as exc:
+        raise AliothError(
+            f"下载或解压 Google Platform-Tools 失败: {exc}",
+            hint=(
+                "请检查网络连接或代理配置 (HTTP_PROXY/HTTPS_PROXY)，"
+                "也可手动下载解压后通过 --tools-dir 指定目录。"
+            ),
+        ) from exc
 
     extracted = target_parent / "platform-tools"
     if not extracted.is_dir():

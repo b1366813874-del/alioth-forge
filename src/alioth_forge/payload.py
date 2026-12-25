@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import bz2
 import hashlib
+import io
 import lzma
 import struct
 import tempfile
 import zipfile
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 
 from alioth_forge.exceptions import PayloadError
@@ -221,7 +222,8 @@ def _decompress_op_data(op_type: int, raw_data: bytes) -> bytes:
                 hint="请运行 `pip install zstandard` 或改用官方 .tgz 线刷包提取 boot.img。",
             ) from exc
         dctx = zstandard.ZstdDecompressor()
-        return dctx.decompress(raw_data)
+        with dctx.stream_reader(io.BytesIO(raw_data)) as reader:
+            return reader.read()
     raise PayloadError(
         f"不支持的 payload 操作类型 (type={op_type})，可能是增量 OTA 包。",
         hint=(
@@ -256,63 +258,77 @@ def extract_partition_from_stream(
 
     block_size = manifest.block_size or 4096
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_file = tempfile.NamedTemporaryFile(
+        dir=output_path.parent,
+        prefix=f".{output_path.name}.",
+        suffix=".tmp",
+        delete=False,
+    )
+    tmp_path = Path(tmp_file.name)
 
-    with open(output_path, "wb+") as out:
-        for op in target.operations:
-            if op.op_type == OP_ZERO:
-                zero_chunk = b"\x00" * block_size
-                for ext in op.dst_extents:
-                    out.seek(ext.start_block * block_size)
-                    for _ in range(ext.num_blocks):
-                        out.write(zero_chunk)
-                continue
+    try:
+        with tmp_file as out:
+            for op in target.operations:
+                if op.op_type == OP_ZERO:
+                    zero_chunk = b"\x00" * block_size
+                    for ext in op.dst_extents:
+                        out.seek(ext.start_block * block_size)
+                        for _ in range(ext.num_blocks):
+                            out.write(zero_chunk)
+                    continue
 
-            if op.op_type not in (OP_REPLACE, OP_REPLACE_BZ, OP_REPLACE_XZ, OP_ZSTD):
-                raise PayloadError(
-                    f"分区 '{partition_name}' 包含不支持的 payload 操作 (type={op.op_type})。",
-                    hint=(
-                        "这通常是增量 OTA 更新包。"
-                        "请改用完整全量 ROM 包（Full OTA 或 .tgz 线刷包）。"
-                    ),
-                )
-
-            stream.seek(data_base + op.data_offset)
-            raw_data = _read_exact(stream, op.data_length)
-
-            if op.data_sha256_hash is not None:
-                actual_op_hash = hashlib.sha256(raw_data).digest()
-                if actual_op_hash != op.data_sha256_hash:
+                if op.op_type not in (OP_REPLACE, OP_REPLACE_BZ, OP_REPLACE_XZ, OP_ZSTD):
                     raise PayloadError(
-                        f"分区 '{partition_name}' 数据块 SHA-256 校验失败。",
-                        hint="ROM 压缩包可能下载不完整或已损坏，请重新下载。",
+                        f"分区 '{partition_name}' 包含不支持的 payload 操作 (type={op.op_type})。",
+                        hint=(
+                            "这通常是增量 OTA 更新包。"
+                            "请改用完整全量 ROM 包（Full OTA 或 .tgz 线刷包）。"
+                        ),
                     )
 
-            decoded = _decompress_op_data(op.op_type, raw_data)
-            pos = 0
-            for ext in op.dst_extents:
-                length = ext.num_blocks * block_size
-                segment = decoded[pos : pos + length]
-                pos += length
-                out.seek(ext.start_block * block_size)
-                out.write(segment)
+                stream.seek(data_base + op.data_offset)
+                raw_data = _read_exact(stream, op.data_length)
 
-        if target.new_info.size is not None:
-            out.truncate(target.new_info.size)
+                if op.data_sha256_hash is not None:
+                    actual_op_hash = hashlib.sha256(raw_data).digest()
+                    if actual_op_hash != op.data_sha256_hash:
+                        raise PayloadError(
+                            f"分区 '{partition_name}' 数据块 SHA-256 校验失败。",
+                            hint="ROM 压缩包可能下载不完整或已损坏，请重新下载。",
+                        )
 
-        if target.new_info.sha256 is not None:
-            out.flush()
-            out.seek(0)
-            digest = hashlib.sha256()
-            while True:
-                chunk = out.read(1024 * 1024)
-                if not chunk:
-                    break
-                digest.update(chunk)
-            if digest.digest() != target.new_info.sha256:
-                raise PayloadError(
-                    f"提取的分区 '{partition_name}' 整体 SHA-256 校验失败。",
-                    hint="请确认 ROM 包完整未损坏。",
-                )
+                decoded = _decompress_op_data(op.op_type, raw_data)
+                pos = 0
+                for ext in op.dst_extents:
+                    length = ext.num_blocks * block_size
+                    segment = decoded[pos : pos + length]
+                    pos += length
+                    out.seek(ext.start_block * block_size)
+                    out.write(segment)
+
+            if target.new_info.size is not None:
+                out.truncate(target.new_info.size)
+
+            if target.new_info.sha256 is not None:
+                out.flush()
+                out.seek(0)
+                digest = hashlib.sha256()
+                while True:
+                    chunk = out.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                if digest.digest() != target.new_info.sha256:
+                    raise PayloadError(
+                        f"提取的分区 '{partition_name}' 整体 SHA-256 校验失败。",
+                        hint="请确认 ROM 包完整未损坏。",
+                    )
+
+        # File handle is now closed (required on Windows before atomic replace).
+        tmp_path.replace(output_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
     return output_path
 
@@ -340,7 +356,7 @@ def extract_partition_from_zip(
     with zipfile.ZipFile(zip_path, "r") as zf:
         payload_info: zipfile.ZipInfo | None = None
         for info in zf.infolist():
-            basename = Path(info.filename).name.lower()
+            basename = PurePosixPath(info.filename.replace("\\", "/")).name.lower()
             if basename == "payload.bin":
                 payload_info = info
                 break

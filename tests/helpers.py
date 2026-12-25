@@ -31,17 +31,22 @@ def pack_os_version(major: int, minor: int, patch: int, year: int, month: int) -
 def make_boot_image(
     *,
     header_version: int = 3,
-    kernel_size: int = 12345,
-    ramdisk_size: int = 6789,
+    kernel_size: int = 1024,
+    ramdisk_size: int = 512,
     page_size: int = 4096,
     os_version_raw: int | None = None,
-    total_size: int = 4096,
+    total_size: int | None = None,
     magic: bytes = BOOT_MAGIC,
 ) -> bytes:
-    """Build a synthetic Android boot image header (v0-v4) padded to total_size."""
+    """Build a synthetic Android boot image header (v0-v4) padded to a valid size."""
     if os_version_raw is None:
         os_version_raw = pack_os_version(13, 0, 0, 2025, 11)
-    buf = bytearray(max(total_size, 64))
+    effective_size = (
+        max(total_size, 64)
+        if total_size is not None
+        else max(8192, page_size + kernel_size + ramdisk_size)
+    )
+    buf = bytearray(effective_size)
     buf[: len(magic)] = magic
     struct.pack_into("<I", buf, 40, header_version)
     if header_version <= 2:
@@ -54,6 +59,47 @@ def make_boot_image(
         struct.pack_into("<I", buf, 12, ramdisk_size)
         struct.pack_into("<I", buf, 16, os_version_raw)
     return bytes(buf)
+
+
+def make_adb_info_stdout(
+    *,
+    model: str = "M2012K11AC",
+    device: str = "alioth",
+    product: str = "alioth",
+    android_version: str = "13",
+    api_level: str = "33",
+    security_patch: str = "2025-11-01",
+    build_incremental: str = "OS1.0.2.0.TKHCNXM",
+    hyperos_ver: str = "OS1.0.2.0.TKHCNXM",
+    miui_ver: str = "V14",
+    abi: str = "arm64-v8a",
+    slot_raw: str = "_a",
+    flash_locked: str = "0",
+    vb_state: str = "orange",
+    kernel: str = "4.19.157-perf",
+    magisk_path: str = "",
+    su_path: str = "",
+) -> str:
+    """Build batched key=value stdout matching DeviceManager.get_adb_info()."""
+    pairs = [
+        ("model", model),
+        ("device", device),
+        ("product", product),
+        ("android_version", android_version),
+        ("api_level", api_level),
+        ("security_patch", security_patch),
+        ("build_incremental", build_incremental),
+        ("hyperos_ver", hyperos_ver),
+        ("miui_ver", miui_ver),
+        ("abi", abi),
+        ("slot_raw", slot_raw),
+        ("flash_locked", flash_locked),
+        ("vb_state", vb_state),
+        ("kernel", kernel),
+        ("magisk_path", magisk_path),
+        ("su_path", su_path),
+    ]
+    return "\n".join(f"{k}={v}" for k, v in pairs) + "\n"
 
 
 def _encode_varint(val: int) -> bytes:
@@ -221,11 +267,18 @@ def build_zip_with_payload(
     return zip_path
 
 
-def build_synthetic_magisk_apk(apk_path: Path, *, modern_v31: bool = True) -> Path:
+def build_synthetic_magisk_apk(
+    apk_path: Path,
+    *,
+    modern_v31: bool = True,
+    include_subdir_asset: bool = False,
+) -> Path:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
         zf.writestr("assets/boot_patch.sh", b"#!/system/bin/sh\necho patched\n")
         zf.writestr("assets/util_functions.sh", b"# util\n")
+        if include_subdir_asset:
+            zf.writestr("assets/chromeos/futility", b"\x7fELFfutility")
         zf.writestr("lib/arm64-v8a/libmagiskboot.so", b"\x7fELFboot")
         zf.writestr("lib/arm64-v8a/libmagiskinit.so", b"\x7fELFinit")
         zf.writestr("lib/arm64-v8a/libbusybox.so", b"\x7fELFbb")

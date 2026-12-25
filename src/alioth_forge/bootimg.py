@@ -113,6 +113,20 @@ def inspect_boot_image(path: Path, *, check_size: bool = True) -> BootImageInfo:
         (os_version_raw,) = struct.unpack_from("<I", header, 16)
         page_size = 4096
 
+    if page_size == 0:
+        raise BootImageError(
+            f"boot 镜像 page_size 无效 (0): {path}",
+            hint="请确认该文件是未损坏的官方 boot.img。",
+        )
+
+    min_declared_size = page_size + kernel_size + ramdisk_size
+    if size < min_declared_size:
+        raise BootImageError(
+            f"boot 镜像疑似被截断: 文件大小 ({size:,} 字节) 小于 "
+            f"header+kernel+ramdisk 声明总大小 ({min_declared_size:,} 字节)。",
+            hint="请重新提取或重新下载完整的官方 boot.img。",
+        )
+
     os_version_str, os_patch_level = parse_os_version(os_version_raw)
     digest = sha256_file(path)
 

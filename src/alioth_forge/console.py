@@ -4,10 +4,27 @@ from __future__ import annotations
 
 import os
 import sys
+import unicodedata
 from collections.abc import Sequence
 from typing import TextIO
 
 from alioth_forge import __version__
+
+
+def display_width(text: str) -> int:
+    """Compute terminal column width accounting for East Asian wide characters."""
+    width = 0
+    for ch in text:
+        if unicodedata.combining(ch):
+            continue
+        width += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return width
+
+
+def pad_display(text: str, target_width: int) -> str:
+    """Right-pad text with ASCII spaces to reach target terminal column width."""
+    padding = max(0, target_width - display_width(text))
+    return f"{text}{' ' * padding}"
 
 
 def _enable_windows_ansi() -> bool:
@@ -93,9 +110,9 @@ class Console:
         self._write(f"\n{self._style(title, '1;37')}")
         if not rows:
             return
-        width = max(len(key) for key, _ in rows)
+        width = max(display_width(key) for key, _ in rows)
         for key, value in rows:
-            label = self._style(key.ljust(width), "36")
+            label = self._style(pad_display(key, width), "36")
             self._write(f"  {label} : {value}")
 
     def confirm(self, prompt_text: str, *, default: bool = False) -> bool:
