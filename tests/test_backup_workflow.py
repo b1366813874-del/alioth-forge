@@ -162,8 +162,9 @@ def test_run_root_test_boot_dry_run(tmp_path: Path, monkeypatch) -> None:
                     return CommandResult(list(args), 0, "alioth\n", "")
                 if "ro.boot.flash.locked" in " ".join(args):
                     return CommandResult(list(args), 0, "0\n", "")
+                return CommandResult(list(args), 0, "", "")
             return super().run(
-                args, timeout=timeout, check=check, allow_in_dry_run=allow_in_dry_run
+                args, timeout=timeout, check=check, allow_in_dry_run=False
             )
 
     ctx = AppContext(
