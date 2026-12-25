@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+.eggs/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+
+# Android images, ROMs, APKs, and downloaded tools
+*.img
+*.apk
+*.tgz
+*.tar.gz
+*.tar.xz
+*.zip
+payload.bin
+platform-tools/
+work/
+backups/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

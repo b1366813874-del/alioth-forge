@@ -1,0 +1,111 @@
+"""Interactive Chinese guided wizard for non-CLI users."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from alioth_forge.exceptions import AliothError
+from alioth_forge.magisk import PatchOptions
+from alioth_forge.workflow import (
+    AppContext,
+    run_doctor,
+    run_extract,
+    run_flash,
+    run_patch,
+    run_restore,
+    run_root,
+    run_tools,
+)
+
+
+def _strip_quotes(raw: str) -> str:
+    return raw.strip().strip('"').strip("'")
+
+
+def _prompt_path(ctx: AppContext, label: str, *, default: str = "") -> Path:
+    while True:
+        raw = _strip_quotes(ctx.console.prompt(label, default=default))
+        if raw:
+            return Path(raw)
+        ctx.console.warn("路径不能为空，请重新输入。")
+
+
+def run_wizard(ctx: AppContext) -> int:
+    """Display an interactive menu invoking alioth-forge workflows."""
+    while True:
+        ctx.console.banner()
+        ctx.console.kv_table(
+            "请选择操作",
+            [
+                ("1", "环境与设备预检 (doctor)"),
+                ("2", "一键自动 Root Redmi K40 (root)"),
+                ("3", "仅从 ROM 提取 boot.img (extract)"),
+                ("4", "仅修补 boot.img，不刷入 (patch)"),
+                ("5", "刷入或临时测试 boot.img (flash)"),
+                ("6", "还原原版 boot.img 备份 (restore)"),
+                ("7", "查看 / 下载 platform-tools 工具 (tools)"),
+                ("0", "退出"),
+            ],
+        )
+        choice = ctx.console.prompt("输入序号", default="1")
+        try:
+            if choice == "0":
+                return 0
+            if choice == "1":
+                run_doctor(ctx)
+            elif choice == "2":
+                source = _prompt_path(ctx, "输入 ROM (.tgz/.zip/payload.bin) 或 boot.img 路径")
+                apk_raw = _strip_quotes(
+                    ctx.console.prompt("本地 Magisk APK 路径（留空则自动下载最新版）", default="")
+                )
+                test_boot = ctx.console.confirm(
+                    "是否仅执行临时启动测试（不永久写入分区）?", default=False
+                )
+                run_root(
+                    ctx,
+                    source,
+                    magisk_apk=Path(apk_raw) if apk_raw else None,
+                    test_boot=test_boot,
+                    patch_options=PatchOptions(),
+                )
+            elif choice == "3":
+                source = _prompt_path(ctx, "输入 ROM 或 payload.bin 路径")
+                out = _prompt_path(ctx, "输出 boot.img 路径", default="boot.img")
+                run_extract(ctx, source, out)
+            elif choice == "4":
+                source = _prompt_path(ctx, "输入 ROM 或 boot.img 路径")
+                out = _prompt_path(ctx, "输出修补镜像路径", default="magisk_patched.img")
+                apk_raw = _strip_quotes(
+                    ctx.console.prompt("本地 Magisk APK 路径（留空则自动下载最新版）", default="")
+                )
+                run_patch(
+                    ctx,
+                    source,
+                    out,
+                    magisk_apk=Path(apk_raw) if apk_raw else None,
+                )
+            elif choice == "5":
+                image = _prompt_path(ctx, "输入待刷入的 boot.img 路径")
+                test_boot = ctx.console.confirm(
+                    "是否仅执行临时启动测试 (fastboot boot)?", default=True
+                )
+                run_flash(ctx, image, test_boot=test_boot)
+            elif choice == "6":
+                target = ctx.console.prompt(
+                    "输入备份目录路径（或 latest 还原最新备份）", default="latest"
+                )
+                run_restore(ctx, backup_target=target)
+            elif choice == "7":
+                do_dl = ctx.console.confirm(
+                    "是否自动下载/更新官方 Google Platform-Tools?", default=False
+                )
+                run_tools(ctx, download=do_dl)
+            else:
+                ctx.console.warn(f"无效选项: {choice}")
+        except AliothError as exc:
+            ctx.console.error(exc.message, hint=exc.hint)
+
+        try:
+            input("\n  按回车键返回主菜单...")
+        except EOFError:
+            return 0

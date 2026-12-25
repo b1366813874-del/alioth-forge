@@ -1,0 +1,64 @@
+"""Smoke tests for the alioth-forge CLI parser and commands."""
+
+from __future__ import annotations
+
+import io
+import tarfile
+from pathlib import Path
+
+import pytest
+from helpers import make_boot_image
+
+from alioth_forge import __version__
+from alioth_forge.cli import main
+
+
+def test_cli_version(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exc:
+        main(["--version"])
+    assert exc.value.code == 0
+    assert __version__ in capsys.readouterr().out
+
+
+def test_cli_help(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exc:
+        main(["--help"])
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    for subcmd in ("doctor", "extract", "patch", "root", "flash", "restore", "tools", "wizard"):
+        assert subcmd in out
+
+
+def test_cli_extract_tgz_success(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # Build a >=1 MiB boot image so default size validation passes via CLI.
+    boot_bytes = make_boot_image(header_version=3, total_size=1024 * 1024)
+    tgz = tmp_path / "k40_rom.tgz"
+    with tarfile.open(tgz, "w:gz") as tf:
+        info = tarfile.TarInfo("alioth/images/boot.img")
+        info.size = len(boot_bytes)
+        tf.addfile(info, io.BytesIO(boot_bytes))
+
+    out_img = tmp_path / "boot.img"
+    rc = main(["extract", str(tgz), "-o", str(out_img)])
+    assert rc == 0
+    assert out_img.read_bytes() == boot_bytes
+    assert "提取成功" in capsys.readouterr().out
+
+
+def test_cli_missing_source_returns_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rc = main(["extract", str(tmp_path / "missing.tgz")])
+    assert rc == 1
+    assert "[ERROR]" in capsys.readouterr().out
+
+
+def test_cli_tools_dry_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("ALIOTH_FORGE_HOME", str(tmp_path / "home"))
+    rc = main(["--dry-run", "tools", "--download"])
+    assert rc == 0
+    assert "[DRY-RUN]" in capsys.readouterr().out
