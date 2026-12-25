@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import io
+import os
+import subprocess
 import tarfile
 from pathlib import Path
 
@@ -62,3 +64,27 @@ def test_cli_tools_dry_run(
     rc = main(["--dry-run", "tools", "--download"])
     assert rc == 0
     assert "[DRY-RUN]" in capsys.readouterr().out
+
+
+def test_run_bat_avoids_nested_quotes_and_executes_on_windows() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    run_bat = repo_root / "run.bat"
+    content = run_bat.read_text(encoding="utf-8")
+
+    assert 'set "PY_CMD="%%I""' not in content
+    assert 'set "PY_EXE=%%~I"' in content
+    assert 'set "PY_ARGS=-3"' in content
+    assert '"%PY_EXE%" %PY_ARGS% -m alioth_forge %*' in content
+
+    if os.name == "nt":
+        proc = subprocess.run(
+            ["cmd", "/c", str(run_bat), "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr or proc.stdout
+        assert __version__ in proc.stdout

@@ -133,16 +133,21 @@ def test_download_magisk_apk_validates_cache_and_download(
         zf.writestr("AndroidManifest.xml", b"ok")
     good_bytes = good_buf.getvalue()
 
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_should_not_leak")
+    captured_headers: list[dict[str, str]] = []
     calls = {"count": 0}
 
     def _ok_dl(req, timeout=120):
         calls["count"] += 1
+        captured_headers.append(dict(req.header_items()))
         return _FakeResp(good_bytes)
 
     monkeypatch.setattr("urllib.request.urlopen", _ok_dl)
     out = download_magisk_apk(rel, cache)
     assert calls["count"] == 1
     assert zipfile.is_zipfile(out)
+    assert captured_headers[0].get("User-agent") == "alioth-forge/1.0"
+    assert all(k.lower() != "authorization" for k in captured_headers[0])
 
     # Valid cached APK must be reused without re-downloading.
     out2 = download_magisk_apk(rel, cache)
@@ -281,3 +286,47 @@ def test_patch_boot_via_app_detects_new_file_and_errors(
     mgr_empty = DeviceManager(Path("adb"), Path("fastboot"), EmptyRunner())
     with pytest.raises(MagiskError, match="未检测到 magisk_patched"):
         patch_boot_via_app(mgr_empty, "SER1", stock, apk, out, console, check_size=False)
+
+
+def test_patch_boot_via_app_skip_app_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stock = tmp_path / "stock.img"
+    stock.write_bytes(make_boot_image(header_version=3, kernel_size=100))
+    patched_payload = make_boot_image(header_version=3, kernel_size=300)
+    apk = tmp_path / "Magisk.apk"
+    apk.write_bytes(b"apk")
+    out = tmp_path / "patched.img"
+    console = Console(stream=io.StringIO(), no_color=True)
+    monkeypatch.setattr("builtins.input", lambda _: "")
+
+    recorded: list[list[str]] = []
+    ls_calls = {"n": 0}
+
+    class SkipInstallRunner(CommandRunner):
+        def run(self, args, *, timeout=120, check=True, allow_in_dry_run=False):
+            recorded.append(list(args))
+            if "ls -1t" in " ".join(args):
+                ls_calls["n"] += 1
+                if ls_calls["n"] == 1:
+                    return CommandResult(list(args), 0, "", "")
+                return CommandResult(list(args), 0, "/sdcard/Download/magisk_patched_ok.img\n", "")
+            if "pull" in args:
+                Path(args[-1]).write_bytes(patched_payload)
+            return CommandResult(list(args), 0, "", "")
+
+    mgr = DeviceManager(Path("adb"), Path("fastboot"), SkipInstallRunner())
+    patch_boot_via_app(
+        mgr,
+        "SER1",
+        stock,
+        apk,
+        out,
+        console,
+        skip_app_install=True,
+        check_size=False,
+    )
+    assert not any("install" in cmd for cmd in recorded)
+    assert any("push" in cmd for cmd in recorded)
+    assert any("pull" in cmd for cmd in recorded)
+    assert out.read_bytes() == patched_payload

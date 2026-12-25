@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -111,8 +112,11 @@ def _ensure_bootloader_fastboot(
     ctx: AppContext,
     device_mgr: DeviceManager,
     serial: str,
+    *,
+    timeout: float = 60.0,
+    poll_interval: float = 1.5,
 ) -> tuple[ConnectedDevice, FastbootDeviceInfo]:
-    """Intercept userspace fastbootd and switch back to bootloader fastboot."""
+    """Intercept userspace fastbootd and poll until bootloader fastboot is ready."""
     fb_info = device_mgr.get_fastboot_info(serial)
     if not ctx.runner.dry_run and fb_info.is_userspace:
         ctx.console.warn(
@@ -120,14 +124,33 @@ def _ensure_bootloader_fastboot(
             "即将自动切换回底层 Bootloader Fastboot..."
         )
         device_mgr.fastboot_reboot_bootloader(serial)
-        conn = device_mgr.wait_for_fastboot(serial=serial, timeout=60)
-        fb_info = device_mgr.get_fastboot_info(conn.serial)
-        if fb_info.is_userspace:
-            raise DeviceNotFoundError(
-                "自动切回 Bootloader Fastboot 失败，设备仍处于 Fastbootd。",
-                hint="请手动长按「电源键 + 音量减」进入底层 Fastboot（兔子/FASTBOOT 界面）后重试。",
+        deadline = time.monotonic() + timeout
+        # Brief initial backoff so USB can tear down the dying fastbootd gadget.
+        time.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
+        while time.monotonic() < deadline:
+            remaining = max(0.1, deadline - time.monotonic())
+            try:
+                conn = device_mgr.wait_for_fastboot(
+                    serial=serial,
+                    timeout=remaining,
+                    poll_interval=poll_interval,
+                )
+            except DeviceNotFoundError:
+                break
+            fb_info = device_mgr.get_fastboot_info(conn.serial)
+            has_response = bool(
+                fb_info.product
+                or fb_info.current_slot
+                or fb_info.unlocked is not None
+                or fb_info.has_slot_boot is not None
             )
-        return conn, fb_info
+            if not fb_info.is_userspace and has_response:
+                return conn, fb_info
+            time.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
+        raise DeviceNotFoundError(
+            "自动切回 Bootloader Fastboot 失败，设备仍处于 Fastbootd 或未重新连接。",
+            hint="请手动长按「电源键 + 音量减」进入底层 Fastboot（兔子/FASTBOOT 界面）后重试。",
+        )
     return ConnectedDevice(serial=serial, mode="fastboot"), fb_info
 
 
@@ -534,6 +557,7 @@ def run_root(
                 apk_path,
                 patched_boot,
                 ctx.console,
+                skip_app_install=skip_app_install,
                 check_size=ctx.check_boot_size,
             )
         else:

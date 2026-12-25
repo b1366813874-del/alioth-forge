@@ -16,10 +16,12 @@ from helpers import (
 
 from alioth_forge.backup import BackupManager
 from alioth_forge.console import Console
+from alioth_forge.exceptions import DeviceNotFoundError
 from alioth_forge.magisk import PatchOptions
 from alioth_forge.runner import CommandResult, CommandRunner
 from alioth_forge.workflow import (
     AppContext,
+    _ensure_bootloader_fastboot,
     run_doctor,
     run_flash,
     run_patch,
@@ -72,6 +74,7 @@ def test_run_root_mocked_full_pipeline_fastbootd_and_restore(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("ALIOTH_FORGE_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr("alioth_forge.workflow.time.sleep", lambda _: None)
     tools_dir = _make_fake_tools(tmp_path)
     stock = tmp_path / "stock.img"
     stock.write_bytes(make_boot_image(header_version=3, kernel_size=100))
@@ -266,6 +269,7 @@ def test_run_flash_fastbootd_and_unlocked_none_confirm(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("ALIOTH_FORGE_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr("alioth_forge.workflow.time.sleep", lambda _: None)
     tools_dir = _make_fake_tools(tmp_path)
     img = tmp_path / "patched.img"
     img.write_bytes(make_boot_image(header_version=3))
@@ -371,3 +375,151 @@ def test_run_patch_and_root_warn_on_os_mismatch(
     assert run_root(ctx_root, stock, magisk_apk=apk) == 0
     assert "Android 主版本不一致" in stream_root.getvalue()
     assert "已取消操作" in stream_root.getvalue()
+
+
+def test_run_root_method_app_skip_app_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ALIOTH_FORGE_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr("builtins.input", lambda _: "")
+    tools_dir = _make_fake_tools(tmp_path)
+    stock = tmp_path / "stock.img"
+    stock.write_bytes(make_boot_image(header_version=3, kernel_size=100))
+    patched_bytes = make_boot_image(header_version=3, kernel_size=250)
+    apk = tmp_path / "Magisk.apk"
+    apk.write_bytes(b"apk")
+
+    commands: list[list[str]] = []
+    state = {"phase": "adb", "ls_count": 0}
+
+    class AppRootRunner(CommandRunner):
+        def run(self, args, *, timeout=120, check=True, allow_in_dry_run=False):
+            commands.append(list(args))
+            cmd = " ".join(args)
+            if _is_adb(args[0]):
+                if args[1:3] == ["devices", "-l"]:
+                    out = (
+                        "List of devices attached\nK40SER\tdevice\n"
+                        if state["phase"] in ("adb", "post")
+                        else "List of devices attached\n"
+                    )
+                    return CommandResult(list(args), 0, out, "")
+                if "printf 'model=%s" in cmd:
+                    su_val = "/system/bin/su" if state["phase"] == "post" else ""
+                    return CommandResult(list(args), 0, make_adb_info_stdout(su_path=su_val), "")
+                if "ls -1t" in cmd:
+                    state["ls_count"] += 1
+                    if state["ls_count"] == 1:
+                        return CommandResult(list(args), 0, "", "")
+                    return CommandResult(
+                        list(args), 0, "/sdcard/Download/magisk_patched_app.img\n", ""
+                    )
+                if "pull" in args:
+                    Path(args[-1]).write_bytes(patched_bytes)
+                if "reboot bootloader" in cmd:
+                    state["phase"] = "fastboot"
+                if "getprop sys.boot_completed" in cmd:
+                    return CommandResult(list(args), 0, "1\n", "")
+            else:
+                if args[1:] == ["devices"]:
+                    fb_out = "K40SER\tfastboot\n" if state["phase"] == "fastboot" else ""
+                    return CommandResult(list(args), 0, fb_out, "")
+                if "getvar is-userspace" in cmd:
+                    return CommandResult(list(args), 0, "", "is-userspace: no\n")
+                if "getvar product" in cmd:
+                    return CommandResult(list(args), 0, "", "product: alioth\n")
+                if "getvar unlocked" in cmd:
+                    return CommandResult(list(args), 0, "", "unlocked: yes\n")
+                if "getvar current-slot" in cmd:
+                    return CommandResult(list(args), 0, "", "current-slot: a\n")
+                if "getvar has-slot:boot" in cmd:
+                    return CommandResult(list(args), 0, "", "has-slot:boot: yes\n")
+                if args[-1] == "reboot":
+                    state["phase"] = "post"
+            return CommandResult(list(args), 0, "", "")
+
+    stream = io.StringIO()
+    ctx = AppContext(
+        console=Console(stream=stream, auto_yes=True, no_color=True),
+        runner=AppRootRunner(),
+        tools_dir=tools_dir,
+        check_boot_size=False,
+    )
+    rc = run_root(ctx, stock, magisk_apk=apk, method="app", skip_app_install=True)
+    assert rc == 0
+    assert not any("install" in c for c in commands)
+    assert "Root 已生效" in stream.getvalue()
+
+
+def test_ensure_bootloader_fastboot_retries_stale_fastbootd_and_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tools_dir = _make_fake_tools(tmp_path)
+    monkeypatch.setattr("alioth_forge.workflow.time.sleep", lambda _: None)
+
+    # Sequence of getvar responses after initial is-userspace: yes:
+    # 1) stale fastbootd (yes)
+    # 2) stale fastbootd (yes)
+    # 3) transient empty response mid-USB-disconnect
+    # 4) real bootloader fastboot (no + product: alioth)
+    seq = iter(
+        [
+            {"is-userspace": "yes", "product": "alioth"},
+            {"is-userspace": "yes", "product": "alioth"},
+            {"is-userspace": "yes", "product": "alioth"},
+            {"is-userspace": "", "product": ""},
+            {"is-userspace": "no", "product": "alioth", "unlocked": "yes"},
+        ]
+    )
+    current: dict[str, str] = {}
+
+    class FlakyFastbootRunner(CommandRunner):
+        def run(self, args, *, timeout=120, check=True, allow_in_dry_run=False):
+            nonlocal current
+            cmd = " ".join(args)
+            if args[1:] == ["devices"]:
+                return CommandResult(list(args), 0, "K40\tfastboot\n", "")
+            if "getvar product" in cmd:
+                current = next(seq)
+                val = current.get("product", "")
+                return CommandResult(list(args), 0, "", f"product: {val}\n" if val else "")
+            if "getvar is-userspace" in cmd:
+                val = current.get("is-userspace", "")
+                return CommandResult(list(args), 0, "", f"is-userspace: {val}\n" if val else "")
+            if "getvar unlocked" in cmd:
+                val = current.get("unlocked", "")
+                return CommandResult(list(args), 0, "", f"unlocked: {val}\n" if val else "")
+            return CommandResult(list(args), 0, "", "")
+
+    ctx = AppContext(
+        console=Console(stream=io.StringIO(), no_color=True),
+        runner=FlakyFastbootRunner(),
+        tools_dir=tools_dir,
+    )
+    conn, fb_info = _ensure_bootloader_fastboot(
+        ctx, ctx.make_device_manager(), "K40", timeout=5.0, poll_interval=0.01
+    )
+    assert conn.serial == "K40"
+    assert fb_info.is_userspace is False
+    assert fb_info.product == "alioth"
+
+    class StuckFastbootdRunner(CommandRunner):
+        def run(self, args, *, timeout=120, check=True, allow_in_dry_run=False):
+            cmd = " ".join(args)
+            if args[1:] == ["devices"]:
+                return CommandResult(list(args), 0, "K40\tfastboot\n", "")
+            if "getvar is-userspace" in cmd:
+                return CommandResult(list(args), 0, "", "is-userspace: yes\n")
+            if "getvar product" in cmd:
+                return CommandResult(list(args), 0, "", "product: alioth\n")
+            return CommandResult(list(args), 0, "", "")
+
+    ctx_stuck = AppContext(
+        console=Console(stream=io.StringIO(), no_color=True),
+        runner=StuckFastbootdRunner(),
+        tools_dir=tools_dir,
+    )
+    with pytest.raises(DeviceNotFoundError, match="自动切回 Bootloader Fastboot 失败"):
+        _ensure_bootloader_fastboot(
+            ctx_stuck, ctx_stuck.make_device_manager(), "K40", timeout=0.05, poll_interval=0.01
+        )

@@ -155,7 +155,7 @@ def download_magisk_apk(release: MagiskRelease, cache_dir: Path) -> Path:
         target.unlink(missing_ok=True)
 
     tmp_path = target.with_suffix(".apk.part")
-    req = urllib.request.Request(release.download_url, headers=_github_headers())
+    req = urllib.request.Request(release.download_url, headers={"User-Agent": "alioth-forge/1.0"})
     try:
         with urllib.request.urlopen(req, timeout=120) as resp, open(tmp_path, "wb") as out:
             shutil.copyfileobj(resp, out, length=256 * 1024)
@@ -390,6 +390,7 @@ def patch_boot_via_app(
     output_path: Path,
     console: Console,
     *,
+    skip_app_install: bool = False,
     check_size: bool = True,
 ) -> Path:
     """Interactive fallback: push boot.img and pull the patched image created by Magisk app."""
@@ -397,8 +398,11 @@ def patch_boot_via_app(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     remote_stock = f"{DEVICE_DOWNLOAD_DIR}/alioth_stock_boot.img"
 
-    console.info("正在安装 Magisk Manager APK...")
-    install_magisk_apk(device, serial, apk_path)
+    if not skip_app_install:
+        console.info("正在安装 Magisk Manager APK...")
+        install_magisk_apk(device, serial, apk_path)
+    else:
+        console.info("已跳过安装 Magisk Manager APK (--skip-app-install)")
 
     before_files = _list_remote_patched_files(device, serial)
 
