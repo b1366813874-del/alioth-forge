@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import os
 from pathlib import Path
 
 from helpers import build_synthetic_magisk_apk, make_boot_image
@@ -42,10 +43,12 @@ def test_backup_manager_create_attach_and_verify(tmp_path: Path) -> None:
 def _make_fake_tools(base: Path) -> Path:
     tools = base / "platform-tools"
     tools.mkdir(parents=True, exist_ok=True)
+    suffix = ".exe" if os.name == "nt" else ""
     for name in ("adb", "fastboot"):
-        exe = tools / name
+        exe = tools / f"{name}{suffix}"
         exe.write_text("#!/bin/sh\n", encoding="utf-8")
-        exe.chmod(0o755)
+        if os.name != "nt":
+            exe.chmod(0o755)
     return tools
 
 
@@ -64,7 +67,7 @@ def test_run_root_mocked_full_pipeline_and_restore(tmp_path: Path, monkeypatch) 
         def run(self, args, *, timeout=120, check=True, allow_in_dry_run=False):
             commands.append(list(args))
             cmd = " ".join(args)
-            if args[0].endswith("adb"):
+            if Path(args[0]).stem.lower() == "adb":
                 if args[1:3] == ["devices", "-l"]:
                     adb_out = (
                         "List of devices attached\nK40SER\tdevice\n"
@@ -151,7 +154,7 @@ def test_run_root_test_boot_dry_run(tmp_path: Path, monkeypatch) -> None:
     class DryStubRunner(CommandRunner):
         def run(self, args, *, timeout=120, check=True, allow_in_dry_run=False):
             if allow_in_dry_run:
-                if args[0].endswith("adb") and args[1:3] == ["devices", "-l"]:
+                if Path(args[0]).stem.lower() == "adb" and args[1:3] == ["devices", "-l"]:
                     return CommandResult(
                         list(args), 0, "List of devices attached\nK40\tdevice\n", ""
                     )
